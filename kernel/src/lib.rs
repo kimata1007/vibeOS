@@ -284,6 +284,178 @@ pub fn parse_ata_identify(data: &[u8; 512]) -> Option<AtaIdentify> {
     })
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MbrPartition {
+    partition_type: u8,
+    start_lba: u32,
+    sector_count: u32,
+}
+
+impl MbrPartition {
+    pub const fn partition_type(self) -> u8 {
+        self.partition_type
+    }
+    pub const fn start_lba(self) -> u32 {
+        self.start_lba
+    }
+    pub const fn sector_count(self) -> u32 {
+        self.sector_count
+    }
+}
+
+/// Read the first non-empty primary MBR partition and verify its disk bounds.
+pub fn parse_mbr_partition(sector: &[u8; 512], device_blocks: u64) -> Option<MbrPartition> {
+    if sector[510] != 0x55 || sector[511] != 0xaa {
+        return None;
+    }
+    for index in 0..4 {
+        let offset = 446 + index * 16;
+        let partition_type = sector[offset + 4];
+        if partition_type == 0 {
+            continue;
+        }
+        let start_lba = u32::from_le_bytes(sector[offset + 8..offset + 12].try_into().ok()?);
+        let sector_count = u32::from_le_bytes(sector[offset + 12..offset + 16].try_into().ok()?);
+        let end = (start_lba as u64).checked_add(sector_count as u64)?;
+        if start_lba == 0 || sector_count == 0 || end > device_blocks {
+            return None;
+        }
+        return Some(MbrPartition {
+            partition_type,
+            start_lba,
+            sector_count,
+        });
+    }
+    None
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Fat16Volume {
+    partition_start: u32,
+    total_sectors: u32,
+    bytes_per_sector: u16,
+    sectors_per_cluster: u8,
+    reserved_sectors: u16,
+    fat_count: u8,
+    root_entry_count: u16,
+    sectors_per_fat: u16,
+    root_directory_sectors: u32,
+    cluster_count: u32,
+}
+
+impl Fat16Volume {
+    pub const fn total_sectors(self) -> u32 {
+        self.total_sectors
+    }
+    pub const fn bytes_per_sector(self) -> u16 {
+        self.bytes_per_sector
+    }
+    pub const fn sectors_per_cluster(self) -> u8 {
+        self.sectors_per_cluster
+    }
+    pub const fn root_entry_count(self) -> u16 {
+        self.root_entry_count
+    }
+    pub const fn cluster_count(self) -> u32 {
+        self.cluster_count
+    }
+    pub const fn root_directory_sectors(self) -> u32 {
+        self.root_directory_sectors
+    }
+    pub const fn root_directory_lba(self) -> u64 {
+        self.partition_start as u64
+            + self.reserved_sectors as u64
+            + self.fat_count as u64 * self.sectors_per_fat as u64
+    }
+}
+
+/// Validate a FAT16 volume boot record and derive its fixed root-directory layout.
+pub fn parse_fat16_bpb(
+    sector: &[u8; 512],
+    partition: MbrPartition,
+    device_block_size: u32,
+) -> Option<Fat16Volume> {
+    if !matches!(partition.partition_type, 0x04 | 0x06 | 0x0e)
+        || sector[510] != 0x55
+        || sector[511] != 0xaa
+    {
+        return None;
+    }
+    let u16_at = |offset: usize| u16::from_le_bytes([sector[offset], sector[offset + 1]]);
+    let u32_at = |offset: usize| u32::from_le_bytes(sector[offset..offset + 4].try_into().unwrap());
+    let bytes_per_sector = u16_at(11);
+    let sectors_per_cluster = sector[13];
+    let reserved_sectors = u16_at(14);
+    let fat_count = sector[16];
+    let root_entry_count = u16_at(17);
+    let total16 = u16_at(19) as u32;
+    let sectors_per_fat = u16_at(22);
+    let total_sectors = if total16 != 0 { total16 } else { u32_at(32) };
+    if bytes_per_sector as u32 != device_block_size
+        || !bytes_per_sector.is_power_of_two()
+        || sectors_per_cluster == 0
+        || !sectors_per_cluster.is_power_of_two()
+        || sectors_per_cluster > 128
+        || reserved_sectors == 0
+        || !(1..=2).contains(&fat_count)
+        || root_entry_count == 0
+        || sectors_per_fat == 0
+        || total_sectors == 0
+        || total_sectors > partition.sector_count
+    {
+        return None;
+    }
+    let root_bytes = (root_entry_count as u32).checked_mul(32)?;
+    let root_directory_sectors = root_bytes.div_ceil(bytes_per_sector as u32);
+    let data_start = (reserved_sectors as u32)
+        .checked_add((fat_count as u32).checked_mul(sectors_per_fat as u32)?)?
+        .checked_add(root_directory_sectors)?;
+    if data_start >= total_sectors {
+        return None;
+    }
+    let cluster_count = (total_sectors - data_start) / sectors_per_cluster as u32;
+    if !(4085..=65524).contains(&cluster_count) {
+        return None;
+    }
+    let fat_entries = (sectors_per_fat as u32).checked_mul(bytes_per_sector as u32)? / 2;
+    if fat_entries < cluster_count + 2 {
+        return None;
+    }
+    Some(Fat16Volume {
+        partition_start: partition.start_lba,
+        total_sectors,
+        bytes_per_sector,
+        sectors_per_cluster,
+        reserved_sectors,
+        fat_count,
+        root_entry_count,
+        sectors_per_fat,
+        root_directory_sectors,
+        cluster_count,
+    })
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FatDirectoryEntry {
+    pub short_name: [u8; 11],
+    pub attributes: u8,
+    pub first_cluster: u16,
+    pub file_size: u32,
+}
+
+/// Parse one live short-name FAT directory entry; omit deleted, long-name, and volume labels.
+pub fn parse_fat_directory_entry(data: &[u8; 32]) -> Option<FatDirectoryEntry> {
+    if data[0] == 0 || data[0] == 0xe5 || data[11] == 0x0f || data[11] & 0x08 != 0 {
+        return None;
+    }
+    Some(FatDirectoryEntry {
+        short_name: data[..11].try_into().ok()?,
+        attributes: data[11],
+        first_cluster: u16::from_le_bytes([data[26], data[27]]),
+        file_size: u32::from_le_bytes(data[28..32].try_into().ok()?),
+    })
+}
+
 /// Build a PCI configuration mechanism #1 address for an aligned register.
 pub fn pci_config_address(bus: u8, device: u8, function: u8, offset: u8) -> Option<u32> {
     if device >= 32 || function >= 8 || offset > 0xfc || offset & 3 != 0 {
@@ -532,9 +704,10 @@ impl Framebuffer {
 #[cfg(test)]
 mod tests {
     use super::{
-        AtaIdentify, FrameTable, FrameTableError, PciAddress, Ps2MouseDecoder, Set1Decoder,
-        decode_pci_function, parse_ata_identify, parse_efi_memory_descriptor, pci_config_address,
-        pit_divisor_for_frequency,
+        AtaIdentify, Fat16Volume, FrameTable, FrameTableError, MbrPartition, PciAddress,
+        Ps2MouseDecoder, Set1Decoder, decode_pci_function, parse_ata_identify,
+        parse_efi_memory_descriptor, parse_fat_directory_entry, parse_fat16_bpb,
+        parse_mbr_partition, pci_config_address, pit_divisor_for_frequency,
     };
 
     #[test]
@@ -728,6 +901,90 @@ mod tests {
         data[213] = 0x50;
         data[234..236].copy_from_slice(&1u16.to_le_bytes());
         assert_eq!(parse_ata_identify(&data), None);
+    }
+
+    #[test]
+    fn mbr_parser_checks_partition_bounds_and_boot_signature() {
+        let mut mbr = [0u8; 512];
+        mbr[450] = 0x06;
+        mbr[454..458].copy_from_slice(&63u32.to_le_bytes());
+        mbr[458..462].copy_from_slice(&1_032_129u32.to_le_bytes());
+        mbr[510] = 0x55;
+        mbr[511] = 0xaa;
+        assert_eq!(
+            parse_mbr_partition(&mbr, 1_032_192),
+            Some(MbrPartition {
+                partition_type: 0x06,
+                start_lba: 63,
+                sector_count: 1_032_129
+            })
+        );
+        assert_eq!(parse_mbr_partition(&mbr, 1_000_000), None);
+        mbr[511] = 0;
+        assert_eq!(parse_mbr_partition(&mbr, 1_032_192), None);
+    }
+
+    #[test]
+    fn fat16_bpb_derives_fixed_root_directory_and_cluster_geometry() {
+        let partition = MbrPartition {
+            partition_type: 0x06,
+            start_lba: 63,
+            sector_count: 1_032_129,
+        };
+        let mut bpb = [0u8; 512];
+        bpb[11..13].copy_from_slice(&512u16.to_le_bytes());
+        bpb[13] = 16;
+        bpb[14..16].copy_from_slice(&1u16.to_le_bytes());
+        bpb[16] = 2;
+        bpb[17..19].copy_from_slice(&512u16.to_le_bytes());
+        bpb[32..36].copy_from_slice(&1_032_129u32.to_le_bytes());
+        bpb[22..24].copy_from_slice(&252u16.to_le_bytes());
+        bpb[510] = 0x55;
+        bpb[511] = 0xaa;
+        let volume = parse_fat16_bpb(&bpb, partition, 512).unwrap();
+        assert_eq!(
+            volume,
+            Fat16Volume {
+                partition_start: 63,
+                total_sectors: 1_032_129,
+                bytes_per_sector: 512,
+                sectors_per_cluster: 16,
+                reserved_sectors: 1,
+                fat_count: 2,
+                root_entry_count: 512,
+                sectors_per_fat: 252,
+                root_directory_sectors: 32,
+                cluster_count: 64_474,
+            }
+        );
+        assert_eq!(volume.root_directory_lba(), 568);
+        assert_eq!(volume.root_directory_sectors(), 32);
+        assert_eq!(volume.root_entry_count(), 512);
+    }
+
+    #[test]
+    fn fat_directory_parser_skips_deleted_lfn_and_volume_entries() {
+        let mut entry = [0u8; 32];
+        entry[..11].copy_from_slice(b"KERNEL  ELF");
+        entry[11] = 0x20;
+        entry[26..28].copy_from_slice(&2u16.to_le_bytes());
+        entry[28..32].copy_from_slice(&4096u32.to_le_bytes());
+        assert_eq!(
+            parse_fat_directory_entry(&entry),
+            Some(super::FatDirectoryEntry {
+                short_name: *b"KERNEL  ELF",
+                attributes: 0x20,
+                first_cluster: 2,
+                file_size: 4096,
+            })
+        );
+        entry[0] = 0xe5;
+        assert_eq!(parse_fat_directory_entry(&entry), None);
+        entry[0] = b'A';
+        entry[11] = 0x0f;
+        assert_eq!(parse_fat_directory_entry(&entry), None);
+        entry[11] = 0x08;
+        assert_eq!(parse_fat_directory_entry(&entry), None);
     }
 
     #[test]
