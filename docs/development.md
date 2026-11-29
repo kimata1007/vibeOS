@@ -28,7 +28,7 @@ The current baseline is the merged framebuffer handoff (PR #7). There are no ope
 
 | Order | Feature / proposed PR | Depends on | State |
 | --- | --- | --- | --- |
-| 08 | Kernel logging and panic diagnostics | Current kernel handoff | In progress; PR #8 |
+| 08 | Kernel logging and panic diagnostics | Current kernel handoff | In progress; PR #19 |
 | 09 | GDT and TSS | Kernel entry | Planned |
 | 10 | IDT and CPU exception handlers | GDT/TSS, logging | Planned |
 | 11 | Parse and reserve UEFI memory map; physical page allocator | BootInfo, exception diagnostics | Planned |
@@ -72,4 +72,4 @@ For each PR, run formatting, target builds, Clippy, relevant host-side unit test
 
 Update the state table and dependency notes as PRs are opened, reviewed, changed, or merged. Keep implementation-specific boot assumptions and limitations alongside the feature that introduces them.
 
-PR #8 validation on the Apple Silicon development host: rustup-managed Rust 1.100.1 passed `cargo fmt --all -- --check`, both target builds via `bash scripts/build.sh`, and Clippy for the kernel and bootloader with `-D warnings`. QEMU 11.1.3 with OVMF, q35/TCG booted the kernel and printed the INFO messages over COM1; QEMU was intentionally stopped after 12 seconds because the kernel remains in its idle halt loop. The panic output path was compiled but not triggered during this boot check. The CI result is pending PR creation.
+PR #19 validation on the Apple Silicon development host: rustup-managed Rust 1.100.1 passed `cargo fmt --all -- --check`, both target builds via `bash scripts/build.sh`, and Clippy for the kernel and bootloader with `-D warnings`. QEMU 11.1.3 with OVMF, q35/TCG booted the kernel and printed the INFO messages over COM1; QEMU was intentionally stopped after 12 seconds because the kernel remains in its idle halt loop. The panic output path was compiled but not triggered during this boot check. The CI result is pending.
