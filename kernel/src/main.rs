@@ -12,6 +12,7 @@ mod interrupts;
 mod logger;
 mod physical_memory;
 mod pic;
+mod timer;
 mod virtual_memory;
 
 const KERNEL_HEAP_SIZE: usize = 1024 * 1024;
@@ -130,6 +131,21 @@ extern "C" fn kernel_main(info: *const vibeos_kernel::BootInfo) -> ! {
                 "Physical memory initialization failed: {error:?}"
             )),
         }
+    }
+
+    // SAFETY: the IDT and PIC are active, the kernel owns the PIT ports, and
+    // the IRQ0 callback only updates an atomic counter.
+    match unsafe { timer::initialize(100) } {
+        Ok(()) => {
+            // SAFETY: the registered IRQ0 callback is interrupt-safe and does not allocate.
+            unsafe { timer::enable_interrupts() };
+            timer::wait_for_ticks(10);
+            logger::info(format_args!(
+                "PIT hardware IRQ0 verified: {} ticks",
+                timer::ticks()
+            ));
+        }
+        Err(error) => logger::error(format_args!("PIT initialization failed: {error:?}")),
     }
 
     // The loader stack and map remain reserved until the kernel no longer needs them.

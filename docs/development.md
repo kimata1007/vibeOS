@@ -20,7 +20,7 @@ UEFI loads BOOTX64.EFI, prints a boot message, and exposes the memory map. The l
 Expected terminal: VibeOS kernel entered after ExitBootServices; Framebuffer rendered.
 Expected QEMU display: VIBEOS / KERNEL OK.
 
-These are expected outputs, not verified test results. The current implementation assumes QEMU/OVMF identity mappings, a free fixed load address, and a supported GOP mode. No allocator, independent page tables, IDT, filesystem or runtime services integration yet. The loader's memory and page tables must remain reserved. License is pending a project decision.
+These are baseline boot outputs; feature-specific QEMU verification results are recorded below. Current implementation still assumes a free fixed kernel load address, identity-mapped boot ranges below 4 GiB, and a supported GOP mode. Paging is writable/executable and does not isolate processes. The loader's memory, BootInfo, and framebuffer remain reserved. License is pending a project decision.
 
 ## Desktop OS roadmap
 
@@ -34,8 +34,8 @@ The current baseline is the merged framebuffer handoff (PR #7). There are no ope
 | 11 | Parse and reserve UEFI memory map; physical page allocator | BootInfo, exception diagnostics (PR #21) | PR #22 open; CI passed |
 | 12 | Kernel virtual memory and owned page tables | Physical allocator (PR #22); preserve live boot ranges | PR #23 open; CI passed |
 | 13 | Kernel heap allocator | Physical memory (PR #22), virtual memory (PR #23) | PR #24 open; CI passed |
-| 14 | Interrupt controller and IRQ dispatch | IDT (PR #21), GDT/TSS (PR #20) | In progress; PR #25 |
-| 15 | Timer and clock ticks | IRQ dispatch | Planned |
+| 14 | Interrupt controller and IRQ dispatch | IDT (PR #21), GDT/TSS (PR #20) | PR #25 open; CI passed |
+| 15 | Timer and clock ticks | IRQ dispatch | In progress; PR #26 |
 | 16 | PS/2 keyboard and mouse drivers | IRQ dispatch, timer optional | Planned |
 | 17 | PCI enumeration and device model | Physical/virtual memory; configuration mechanism access | Planned |
 | 18 | Framebuffer drawing primitives and bitmap font | Existing GOP framebuffer | Planned |
@@ -84,4 +84,8 @@ PR #23 replaces firmware page tables with a kernel-owned PML4, PDPT, and four pa
 
 PR #24 adds a first-fit, coalescing free-list heap with a global spin lock. It uses a 1 MiB contiguous physical arena, enables Rust's `GlobalAlloc`, and smoke-tests `Vec`/`Box` allocation and deallocation after paging is active. Host tests cover alignment, reuse, coalescing, oversized requests, and one-time initialization.
 
-PR #25 begins with the legacy dual 8259A PIC used by QEMU q35 compatibility routing. It remaps IRQ0–15 to IDT vectors 32–47, leaves all lines masked until a handler is registered, sends EOIs after dispatch, and handles spurious IRQ7/15. QEMU verified the software INT stub/dispatcher/IRET path without enabling hardware interrupts; the PIT PR will verify real IRQ delivery.
+PR #25 adds the legacy dual 8259A PIC used by QEMU q35 compatibility routing. It remaps IRQ0–15 to IDT vectors 32–47, leaves all lines masked until a handler is registered, sends EOIs after dispatch, and handles spurious IRQ7/15. QEMU verified the software INT stub/dispatcher/IRET path. CI passed on `6bcb298`.
+
+PR #26 programs PIT channel 0 in periodic mode 3 and delivers ticks through the registered PIC IRQ0 handler. The handler only increments an atomic counter; boot enables CPU interrupts after the PIT and handler are configured, then waits for ten real timer interrupts. The legacy PIT input clock is approximately 1.193182 MHz; the selected divisor requests 100 Hz. This remains a single-core clock tick source: it does not provide monotonic wall-clock time, timer queues, calibration, APIC routing, or interrupt-safe general-purpose locks.
+
+PR #26 local validation on Apple Silicon: `cargo fmt --all -- --check`, `cargo test -p vibeos-kernel --lib` (12 passed), `bash scripts/build.sh`, and Clippy for the UEFI bootloader and x86-64 kernel with `-D warnings` passed using the rustup-managed toolchain. QEMU 11.1.3 with OVMF, q35/TCG booted and printed `PIT hardware IRQ0 verified: 10 ticks`, then reached framebuffer rendering. The timer callback was kept allocation-free. GitHub Actions CI passed on implementation commit `ac3f886`; each later PR revision is rechecked.
