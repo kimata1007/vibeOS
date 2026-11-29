@@ -167,28 +167,12 @@ extern "C" fn kernel_main(info: *const vibeos_kernel::BootInfo) -> ! {
                 ));
                 let mut registry = vibeos_kernel::BlockDeviceRegistry::<1>::new();
                 match registry.register(&mut disk) {
-                    Ok(device_id) => {
-                        let mut sector = [0u8; 4096];
-                        let length = geometry.block_size() as usize;
-                        match registry
-                            .get_mut(device_id)
-                            .and_then(|device| device.read_blocks(0, &mut sector[..length]))
-                        {
-                            Ok(()) if sector[510] == 0x55 && sector[511] == 0xaa => {
-                                logger::info(format_args!(
-                                    "AHCI LBA0 read verified: prefix={:02x}{:02x}, boot_signature={:02x}{:02x}",
-                                    sector[0], sector[1], sector[511], sector[510]
-                                ));
-                            }
-                            Ok(()) => logger::error(format_args!(
-                                "AHCI LBA0 unexpected data: prefix={:02x}{:02x}, signature={:02x}{:02x}",
-                                sector[0], sector[1], sector[511], sector[510]
-                            )),
-                            Err(error) => {
-                                logger::error(format_args!("AHCI LBA0 read failed: {error:?}"))
-                            }
+                    Ok(device_id) => match registry.get_mut(device_id) {
+                        Ok(device) => inspect_fat16_root(device, geometry),
+                        Err(error) => {
+                            logger::error(format_args!("AHCI block lookup failed: {error:?}"))
                         }
-                    }
+                    },
                     Err(error) => {
                         logger::error(format_args!("AHCI block registration failed: {error:?}"))
                     }
@@ -248,6 +232,81 @@ extern "C" fn kernel_main(info: *const vibeos_kernel::BootInfo) -> ! {
         }
         unsafe { core::arch::asm!("hlt", options(nomem, nostack)) };
     }
+}
+
+fn inspect_fat16_root(
+    device: &mut (dyn vibeos_kernel::BlockDevice + '_),
+    geometry: vibeos_kernel::BlockGeometry,
+) {
+    if geometry.block_size() != 512 {
+        logger::error(format_args!(
+            "FAT16 mount requires 512-byte blocks, got {}",
+            geometry.block_size()
+        ));
+        return;
+    }
+    let mut sector = [0u8; 512];
+    if let Err(error) = device.read_blocks(0, &mut sector) {
+        logger::error(format_args!("AHCI MBR read failed: {error:?}"));
+        return;
+    }
+    if sector[510] != 0x55 || sector[511] != 0xaa {
+        logger::error(format_args!("Disk has no valid MBR signature"));
+        return;
+    }
+    let Some(partition) = vibeos_kernel::parse_mbr_partition(&sector, geometry.block_count())
+    else {
+        logger::error(format_args!("No in-range MBR partition found"));
+        return;
+    };
+    logger::info(format_args!(
+        "MBR partition: type={:#04x}, start={}, sectors={}",
+        partition.partition_type(),
+        partition.start_lba(),
+        partition.sector_count()
+    ));
+    if let Err(error) = device.read_blocks(partition.start_lba() as u64, &mut sector) {
+        logger::error(format_args!(
+            "FAT volume boot-sector read failed: {error:?}"
+        ));
+        return;
+    }
+    let Some(volume) = vibeos_kernel::parse_fat16_bpb(&sector, partition, geometry.block_size())
+    else {
+        logger::error(format_args!(
+            "MBR partition is not a supported FAT16 volume"
+        ));
+        return;
+    };
+    logger::info(format_args!(
+        "FAT16 mounted read-only: {} sectors, cluster={} sectors, clusters={}, root_entries={}",
+        volume.total_sectors(),
+        volume.sectors_per_cluster(),
+        volume.cluster_count(),
+        volume.root_entry_count()
+    ));
+
+    let mut entries = 0usize;
+    'root: for index in 0..volume.root_directory_sectors() {
+        let lba = volume.root_directory_lba() + index as u64;
+        if let Err(error) = device.read_blocks(lba, &mut sector) {
+            logger::error(format_args!("FAT16 root-directory read failed: {error:?}"));
+            return;
+        }
+        for entry in sector.as_chunks::<32>().0 {
+            if entry[0] == 0 {
+                break 'root;
+            }
+            if let Some(entry) = vibeos_kernel::parse_fat_directory_entry(entry) {
+                logger::info(format_args!(
+                    "FAT16 root entry: name={:?}, attributes={:#04x}, cluster={}, size={}",
+                    entry.short_name, entry.attributes, entry.first_cluster, entry.file_size
+                ));
+                entries += 1;
+            }
+        }
+    }
+    logger::info(format_args!("FAT16 root entries listed: {entries}"));
 }
 
 #[panic_handler]
