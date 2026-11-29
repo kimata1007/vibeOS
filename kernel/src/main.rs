@@ -307,6 +307,23 @@ fn inspect_fat16_root(
         }
     }
     logger::info(format_args!("FAT16 root entries listed: {entries}"));
+
+    match vibeos_kernel::Fat16::mount(device) {
+        Ok(mut filesystem) => {
+            let path = [*b"EFI        ", *b"BOOT       ", *b"BOOTX64 EFI"];
+            let mut file = alloc::vec![0; 256 * 1024];
+            match filesystem.read_file(&path, &mut file) {
+                Ok(length) => logger::info(format_args!(
+                    "FAT16 file read: EFI/BOOT/BOOTX64.EFI bytes={length}, prefix={:02x}{:02x}{:02x}{:02x}",
+                    file[0], file[1], file[2], file[3]
+                )),
+                Err(error) => {
+                    logger::error(format_args!("FAT16 bootloader file read failed: {error:?}"))
+                }
+            }
+        }
+        Err(error) => logger::error(format_args!("FAT16 filesystem remount failed: {error:?}")),
+    }
 }
 
 #[panic_handler]
