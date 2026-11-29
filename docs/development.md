@@ -36,7 +36,7 @@ The current baseline is the merged framebuffer handoff (PR #7). There are no ope
 | 13 | Kernel heap allocator | Physical memory (PR #22), virtual memory (PR #23) | PR #24 open; CI passed |
 | 14 | Interrupt controller and IRQ dispatch | IDT (PR #21), GDT/TSS (PR #20) | PR #25 open; CI passed |
 | 15 | Timer and clock ticks | IRQ dispatch | In progress; PR #26 |
-| 16a | PS/2 keyboard driver and scan-code input queue | IRQ dispatch (PR #25), controller I/O | In progress; PR #27 |
+| 16a | PS/2 keyboard driver and scan-code input queue | IRQ dispatch (PR #25), controller I/O | PR #27 open; CI passed |
 | 16b | PS/2 mouse driver and packet input | IRQ dispatch (PR #25), PS/2 controller | Planned |
 | 17 | PCI enumeration and device model | Physical/virtual memory; configuration mechanism access | Planned |
 | 18 | Framebuffer drawing primitives and bitmap font | Existing GOP framebuffer | Planned |
@@ -92,4 +92,4 @@ PR #26 programs PIT channel 0 in periodic mode 3 and delivers ticks through the 
 
 PR #26 local validation on Apple Silicon: `cargo fmt --all -- --check`, `cargo test -p vibeos-kernel --lib` (12 passed), `bash scripts/build.sh`, and Clippy for the UEFI bootloader and x86-64 kernel with `-D warnings` passed using the rustup-managed toolchain. QEMU 11.1.3 with OVMF, q35/TCG booted and printed `PIT hardware IRQ0 verified: 10 ticks`, then reached framebuffer rendering. The timer callback was kept allocation-free. GitHub Actions CI passed on implementation commit `ac3f886`; each later PR revision is rechecked.
 
-PR #27 initializes the first i8042 port, enables set-2-to-set-1 translation, requests keyboard scan-code reporting, registers IRQ1, and buffers incoming bytes in a bounded single-producer/single-consumer ring. The host-testable decoder recognizes common set-1 keys, extended prefixes, press/release state, shift, caps lock, and the complete Pause sequence. The idle kernel loop drains queued scan codes to COM1 for bring-up verification. QEMU monitor `sendkey a` produced make code `0x1e` and break code `0x9e` on serial. The queue is intentionally raw scan codes; GUI key events and layout handling come later. CI result will be recorded after the PR run completes.
+PR #27 initializes the first i8042 port, enables set-2-to-set-1 translation, requests keyboard scan-code reporting, registers IRQ1, and buffers incoming bytes in a bounded single-producer/single-consumer ring. The host-testable decoder recognizes common set-1 keys, extended prefixes, press/release state, shift, caps lock, and the complete Pause sequence. The idle kernel loop drains queued scan codes to COM1 for bring-up verification. QEMU monitor `sendkey a` produced make code `0x1e` and break code `0x9e` on serial. The queue is intentionally raw scan codes; GUI key events and layout handling come later. CI run #32 passed on implementation commit `9fa2246`; each later PR revision is rechecked.
