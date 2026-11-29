@@ -1,6 +1,10 @@
 #![no_std]
 
 //! Shared boot handoff ABI. Addresses remain valid while loader memory is reserved.
+mod heap;
+
+pub use heap::{HeapInitError, LockedHeap};
+
 #[repr(C)]
 pub struct BootInfo {
     pub memory_map: *const u8,
@@ -116,6 +120,37 @@ impl<const N: usize> FrameTable<N> {
         None
     }
 
+    pub fn allocate_contiguous(&mut self, count: usize) -> Option<usize> {
+        if count == 0 || count > N || self.free_count < count {
+            return None;
+        }
+        let last_start = N - count;
+        let first_end = self.next_hint.min(last_start + 1);
+        for start in self.next_hint.min(last_start + 1)..=last_start {
+            if self.states[start..start + count]
+                .iter()
+                .all(|state| *state == 1)
+            {
+                self.states[start..start + count].fill(2);
+                self.next_hint = (start + count) % N;
+                self.free_count -= count;
+                return Some(start);
+            }
+        }
+        for start in 0..first_end {
+            if self.states[start..start + count]
+                .iter()
+                .all(|state| *state == 1)
+            {
+                self.states[start..start + count].fill(2);
+                self.next_hint = (start + count) % N;
+                self.free_count -= count;
+                return Some(start);
+            }
+        }
+        None
+    }
+
     pub fn release(&mut self, index: usize) -> Result<(), FrameTableError> {
         let state = self
             .states
@@ -220,5 +255,27 @@ mod tests {
             frames.mark_available(usize::MAX, 2),
             Err(FrameTableError::OutOfRange)
         );
+    }
+
+    #[test]
+    fn allocates_contiguous_frame_runs_and_returns_them_on_release() {
+        let mut frames = FrameTable::<16>::new();
+        frames.mark_available(2, 10).unwrap();
+        assert_eq!(frames.allocate_contiguous(4), Some(2));
+        assert_eq!(frames.free_count(), 6);
+        assert_eq!(frames.allocate_contiguous(7), None);
+        for frame in 2..6 {
+            frames.release(frame).unwrap();
+        }
+        assert_eq!(frames.allocate_contiguous(7), Some(2));
+        assert_eq!(frames.free_count(), 3);
+    }
+
+    #[test]
+    fn zero_length_contiguous_allocations_are_rejected() {
+        let mut frames = FrameTable::<4>::new();
+        frames.mark_available(0, 4).unwrap();
+        assert_eq!(frames.allocate_contiguous(0), None);
+        assert_eq!(frames.free_count(), 4);
     }
 }
