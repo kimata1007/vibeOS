@@ -1,6 +1,9 @@
 #![no_std]
 #![no_main]
 
+extern crate alloc;
+
+use alloc::{boxed::Box, vec::Vec};
 use core::{arch::global_asm, panic::PanicInfo};
 
 mod framebuffer;
@@ -9,6 +12,11 @@ mod interrupts;
 mod logger;
 mod physical_memory;
 mod virtual_memory;
+
+const KERNEL_HEAP_SIZE: usize = 1024 * 1024;
+
+#[global_allocator]
+static KERNEL_HEAP: vibeos_kernel::LockedHeap = vibeos_kernel::LockedHeap::new();
 
 global_asm!(
     ".section .bss.stack,\"aw\",@nobits",
@@ -68,6 +76,37 @@ extern "C" fn kernel_main(info: *const vibeos_kernel::BootInfo) -> ! {
                         // SAFETY: VM initialization completed and CR3 is stable during boot.
                         if let Ok(root) = unsafe { virtual_memory::current_root() } {
                             logger::info(format_args!("Active PML4 at {root:#x}"));
+                        }
+                        match unsafe {
+                            physical_memory::allocate_contiguous_frames(KERNEL_HEAP_SIZE / 4096)
+                        } {
+                            Ok(heap_start) => {
+                                // SAFETY: the contiguous frames are identity-mapped and reserved
+                                // exclusively for the global heap for the rest of kernel lifetime.
+                                match unsafe {
+                                    KERNEL_HEAP.initialize(heap_start as *mut u8, KERNEL_HEAP_SIZE)
+                                } {
+                                    Ok(()) => {
+                                        logger::info(format_args!(
+                                            "Kernel heap initialized at {heap_start:#x} ({KERNEL_HEAP_SIZE} bytes)"
+                                        ));
+                                        let mut values = Vec::with_capacity(8);
+                                        values.extend(1u64..=8);
+                                        let total = Box::new(values.iter().sum::<u64>());
+                                        logger::info(format_args!(
+                                            "Heap allocation smoke check: {total}"
+                                        ));
+                                        drop(total);
+                                        drop(values);
+                                    }
+                                    Err(error) => logger::error(format_args!(
+                                        "Kernel heap initialization failed: {error:?}"
+                                    )),
+                                }
+                            }
+                            Err(error) => logger::error(format_args!(
+                                "Kernel heap backing allocation failed: {error:?}"
+                            )),
                         }
                     }
                     Err(error) => logger::error(format_args!(

@@ -116,6 +116,22 @@ pub unsafe fn allocate_frame() -> Result<u64, PhysicalMemoryError> {
     Ok((frame as u64) * PAGE_SIZE)
 }
 
+/// Allocate a physically contiguous run of 4 KiB frames and return its base.
+///
+/// # Safety
+/// Callers must serialize this operation against every other allocator call.
+pub unsafe fn allocate_contiguous_frames(count: usize) -> Result<u64, PhysicalMemoryError> {
+    if !unsafe { ptr::addr_of!(INITIALIZED).read() } {
+        return Err(PhysicalMemoryError::InvalidMemoryMap);
+    }
+    // SAFETY: caller serializes access to the allocator state.
+    let table = unsafe { &mut *ptr::addr_of_mut!(FRAME_TABLE) };
+    let first = table
+        .allocate_contiguous(count)
+        .ok_or(PhysicalMemoryError::OutOfFrames)?;
+    Ok((first as u64) * PAGE_SIZE)
+}
+
 /// Return a previously allocated physical frame to the allocator.
 ///
 /// # Safety
