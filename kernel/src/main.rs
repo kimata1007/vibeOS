@@ -11,6 +11,7 @@ mod gdt;
 mod interrupts;
 mod logger;
 mod physical_memory;
+mod pic;
 mod virtual_memory;
 
 const KERNEL_HEAP_SIZE: usize = 1024 * 1024;
@@ -43,6 +44,17 @@ extern "C" fn kernel_main(info: *const vibeos_kernel::BootInfo) -> ! {
     unsafe { gdt::initialize() };
     // SAFETY: GDT/TSS are live, and IDT is installed before interrupts are enabled.
     unsafe { interrupts::initialize() };
+    // SAFETY: boot is single-core with IF cleared and PIC I/O ports are kernel-owned.
+    match unsafe { pic::initialize() } {
+        Ok(()) => logger::info(format_args!("Legacy PIC remapped and masked")),
+        Err(error) => logger::error(format_args!("PIC initialization failed: {error:?}")),
+    }
+    // SAFETY: IDT and PIC are initialized; this uses a software IRQ with IF still clear.
+    if unsafe { interrupts::dispatch_smoke_test() } {
+        logger::info(format_args!("IRQ entry/return path verified"));
+    } else {
+        logger::error(format_args!("IRQ entry/return path failed"));
+    }
     logger::info(format_args!("GDT, TSS, and IDT loaded"));
 
     if !info.is_null() {
