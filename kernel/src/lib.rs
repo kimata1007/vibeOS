@@ -1,10 +1,12 @@
 #![no_std]
 
 //! Shared boot handoff ABI. Addresses remain valid while loader memory is reserved.
+mod block;
 mod font8x8;
 mod graphics;
 mod heap;
 
+pub use block::{BlockDevice, BlockDeviceId, BlockDeviceRegistry, BlockError, BlockGeometry};
 pub use graphics::{Canvas, PixelFormat};
 pub use heap::{HeapInitError, LockedHeap};
 
