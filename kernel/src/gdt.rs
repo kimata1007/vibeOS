@@ -102,6 +102,19 @@ pub unsafe fn initialize() {
     }
 }
 
+/// Set IST1 before the IDT routes double faults to it.
+///
+/// # Safety
+/// The stack must be mapped, writable, at least 16-byte aligned at its top, and
+/// remain reserved while this TSS is active. Call only after `initialize` and
+/// before enabling exceptions or interrupts.
+pub unsafe fn set_ist1(stack_top: u64) {
+    // SAFETY: caller upholds the lifetime and initialization requirements.
+    let tss = ptr::addr_of_mut!(TSS);
+    // TSS is packed; IST[0] may not be aligned for a normal u64 store.
+    unsafe { ptr::addr_of_mut!((*tss).ist[0]).write_unaligned(stack_top) };
+}
+
 fn tss_descriptor_low(base: u64) -> u64 {
     let limit = (size_of::<TaskStateSegment>() - 1) as u64;
     (limit & 0xffff)
