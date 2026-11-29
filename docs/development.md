@@ -36,7 +36,8 @@ The current baseline is the merged framebuffer handoff (PR #7). There are no ope
 | 13 | Kernel heap allocator | Physical memory (PR #22), virtual memory (PR #23) | PR #24 open; CI passed |
 | 14 | Interrupt controller and IRQ dispatch | IDT (PR #21), GDT/TSS (PR #20) | PR #25 open; CI passed |
 | 15 | Timer and clock ticks | IRQ dispatch | In progress; PR #26 |
-| 16 | PS/2 keyboard and mouse drivers | IRQ dispatch, timer optional | Planned |
+| 16a | PS/2 keyboard driver and scan-code input queue | IRQ dispatch (PR #25), controller I/O | In progress; PR #27 |
+| 16b | PS/2 mouse driver and packet input | IRQ dispatch (PR #25), PS/2 controller | Planned |
 | 17 | PCI enumeration and device model | Physical/virtual memory; configuration mechanism access | Planned |
 | 18 | Framebuffer drawing primitives and bitmap font | Existing GOP framebuffer | Planned |
 | 19 | Block device layer and QEMU storage driver | PCI, DMA-safe memory | Planned |
@@ -60,6 +61,7 @@ The current baseline is the merged framebuffer handoff (PR #7). There are no ope
 - Install GDT/TSS before IDT handlers that may use a dedicated exception stack. Parse the UEFI memory map while its descriptor format and reserved loader allocations are still available. Never reclaim the loader, kernel, active stack, BootInfo/map, or framebuffer ranges.
 - Build new page tables only after physical page allocation is reliable; explicitly map all live boot handoff regions before switching CR3. Add the heap after the kernel has a safe virtual mapping strategy.
 - Keep interrupt-controller setup separate from device drivers. Enable individual IRQ sources only after handlers and end-of-interrupt behavior are in place. Use the QEMU q35 machine's discoverable interrupt topology rather than assuming legacy PIC routing forever.
+- Bring up the PS/2 keyboard and mouse in separate reviewable changes. Keep device command polling out of interrupt context; IRQ handlers should only drain device bytes into bounded queues. Start with legacy set-1 keyboard decoding before building the general input event queue.
 - Add process isolation only after page-table ownership and user-mode entry are validated. User applications depend on a stable syscall and file descriptor interface.
 - Bring up graphics primitives independently of windowing. The desktop depends on working keyboard/mouse events and a cooperative or preemptive task model.
 - Network protocols depend on a functioning PCI device path and packet buffers. User sockets are last because they depend on both the network stack and process/syscall interfaces.
@@ -89,3 +91,5 @@ PR #25 adds the legacy dual 8259A PIC used by QEMU q35 compatibility routing. It
 PR #26 programs PIT channel 0 in periodic mode 3 and delivers ticks through the registered PIC IRQ0 handler. The handler only increments an atomic counter; boot enables CPU interrupts after the PIT and handler are configured, then waits for ten real timer interrupts. The legacy PIT input clock is approximately 1.193182 MHz; the selected divisor requests 100 Hz. This remains a single-core clock tick source: it does not provide monotonic wall-clock time, timer queues, calibration, APIC routing, or interrupt-safe general-purpose locks.
 
 PR #26 local validation on Apple Silicon: `cargo fmt --all -- --check`, `cargo test -p vibeos-kernel --lib` (12 passed), `bash scripts/build.sh`, and Clippy for the UEFI bootloader and x86-64 kernel with `-D warnings` passed using the rustup-managed toolchain. QEMU 11.1.3 with OVMF, q35/TCG booted and printed `PIT hardware IRQ0 verified: 10 ticks`, then reached framebuffer rendering. The timer callback was kept allocation-free. GitHub Actions CI passed on implementation commit `ac3f886`; each later PR revision is rechecked.
+
+PR #27 initializes the first i8042 port, enables set-2-to-set-1 translation, requests keyboard scan-code reporting, registers IRQ1, and buffers incoming bytes in a bounded single-producer/single-consumer ring. The host-testable decoder recognizes common set-1 keys, extended prefixes, press/release state, shift, caps lock, and the complete Pause sequence. The idle kernel loop drains queued scan codes to COM1 for bring-up verification. QEMU monitor `sendkey a` produced make code `0x1e` and break code `0x9e` on serial. The queue is intentionally raw scan codes; GUI key events and layout handling come later. CI result will be recorded after the PR run completes.

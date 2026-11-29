@@ -15,6 +15,149 @@ pub fn pit_divisor_for_frequency(frequency_hz: u32) -> Option<u16> {
     u16::try_from(divisor).ok()
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct KeyEvent {
+    pub code: u8,
+    pub pressed: bool,
+    pub extended: bool,
+    pub ascii: Option<u8>,
+}
+
+/// Decoder for the common set-1 byte stream emitted by a translated PS/2 port.
+#[derive(Default)]
+pub struct Set1Decoder {
+    extended: bool,
+    pause_bytes_remaining: u8,
+    left_shift: bool,
+    right_shift: bool,
+    caps_lock: bool,
+}
+
+impl Set1Decoder {
+    pub fn feed(&mut self, byte: u8) -> Option<KeyEvent> {
+        if self.pause_bytes_remaining != 0 {
+            self.pause_bytes_remaining -= 1;
+            return None;
+        }
+        if byte == 0xe1 {
+            self.extended = false;
+            self.pause_bytes_remaining = 5;
+            return None;
+        }
+        if byte == 0xe0 {
+            self.extended = true;
+            return None;
+        }
+        let extended = core::mem::replace(&mut self.extended, false);
+        let pressed = byte & 0x80 == 0;
+        let code = byte & 0x7f;
+        if !extended {
+            match code {
+                0x2a => self.left_shift = pressed,
+                0x36 => self.right_shift = pressed,
+                0x3a if pressed => self.caps_lock = !self.caps_lock,
+                _ => {}
+            }
+        }
+        let shifted = self.left_shift || self.right_shift;
+        Some(KeyEvent {
+            code,
+            pressed,
+            extended,
+            ascii: if pressed && !extended {
+                set1_ascii(code, shifted, self.caps_lock)
+            } else {
+                None
+            },
+        })
+    }
+}
+
+fn set1_ascii(code: u8, shifted: bool, caps_lock: bool) -> Option<u8> {
+    const LETTERS: &[(u8, u8)] = &[
+        (0x1e, b'a'),
+        (0x30, b'b'),
+        (0x2e, b'c'),
+        (0x20, b'd'),
+        (0x12, b'e'),
+        (0x21, b'f'),
+        (0x22, b'g'),
+        (0x23, b'h'),
+        (0x17, b'i'),
+        (0x24, b'j'),
+        (0x25, b'k'),
+        (0x26, b'l'),
+        (0x32, b'm'),
+        (0x31, b'n'),
+        (0x18, b'o'),
+        (0x19, b'p'),
+        (0x10, b'q'),
+        (0x13, b'r'),
+        (0x1f, b's'),
+        (0x14, b't'),
+        (0x16, b'u'),
+        (0x2f, b'v'),
+        (0x11, b'w'),
+        (0x2d, b'x'),
+        (0x15, b'y'),
+        (0x2c, b'z'),
+    ];
+    if let Some((_, letter)) = LETTERS.iter().find(|(scan, _)| *scan == code) {
+        return Some(if shifted ^ caps_lock {
+            letter.to_ascii_uppercase()
+        } else {
+            *letter
+        });
+    }
+    let plain = match code {
+        0x02..=0x0a => b"123456789"[(code - 0x02) as usize],
+        0x0b => b'0',
+        0x0c => b'-',
+        0x0d => b'=',
+        0x0e => 0x08,
+        0x0f => b'\t',
+        0x1a => b'[',
+        0x1b => b']',
+        0x1c => b'\n',
+        0x27 => b';',
+        0x28 => b'\'',
+        0x29 => b'`',
+        0x2b => b'\\',
+        0x33 => b',',
+        0x34 => b'.',
+        0x35 => b'/',
+        0x39 => b' ',
+        _ => return None,
+    };
+    if !shifted {
+        return Some(plain);
+    }
+    Some(match plain {
+        b'1' => b'!',
+        b'2' => b'@',
+        b'3' => b'#',
+        b'4' => b'$',
+        b'5' => b'%',
+        b'6' => b'^',
+        b'7' => b'&',
+        b'8' => b'*',
+        b'9' => b'(',
+        b'0' => b')',
+        b'-' => b'_',
+        b'=' => b'+',
+        b'[' => b'{',
+        b']' => b'}',
+        b';' => b':',
+        b'\'' => b'"',
+        b'`' => b'~',
+        b'\\' => b'|',
+        b',' => b'<',
+        b'.' => b'>',
+        b'/' => b'?',
+        other => other,
+    })
+}
+
 #[repr(C)]
 pub struct BootInfo {
     pub memory_map: *const u8,
@@ -215,7 +358,8 @@ impl Framebuffer {
 #[cfg(test)]
 mod tests {
     use super::{
-        FrameTable, FrameTableError, parse_efi_memory_descriptor, pit_divisor_for_frequency,
+        FrameTable, FrameTableError, Set1Decoder, parse_efi_memory_descriptor,
+        pit_divisor_for_frequency,
     };
 
     #[test]
@@ -303,5 +447,45 @@ mod tests {
         assert_eq!(pit_divisor_for_frequency(19), Some(62_799));
         assert_eq!(pit_divisor_for_frequency(100), Some(11_932));
         assert_eq!(pit_divisor_for_frequency(1_193_182), Some(1));
+    }
+
+    #[test]
+    fn set1_decoder_emits_press_release_and_extended_events() {
+        let mut decoder = Set1Decoder::default();
+        assert_eq!(
+            decoder.feed(0x1e),
+            Some(super::KeyEvent {
+                code: 0x1e,
+                pressed: true,
+                extended: false,
+                ascii: Some(b'a'),
+            })
+        );
+        assert_eq!(decoder.feed(0x9e).unwrap().ascii, None);
+        assert_eq!(decoder.feed(0xe0), None);
+        let right_arrow = decoder.feed(0x4d).unwrap();
+        assert!(right_arrow.pressed && right_arrow.extended);
+        assert_eq!(right_arrow.ascii, None);
+    }
+
+    #[test]
+    fn set1_decoder_tracks_shift_and_caps_lock() {
+        let mut decoder = Set1Decoder::default();
+        decoder.feed(0x2a);
+        assert_eq!(decoder.feed(0x1e).unwrap().ascii, Some(b'A'));
+        decoder.feed(0xaa);
+        decoder.feed(0x3a);
+        assert_eq!(decoder.feed(0x1e).unwrap().ascii, Some(b'A'));
+        decoder.feed(0x2a);
+        assert_eq!(decoder.feed(0x1e).unwrap().ascii, Some(b'a'));
+    }
+
+    #[test]
+    fn set1_decoder_ignores_the_complete_pause_sequence() {
+        let mut decoder = Set1Decoder::default();
+        for byte in [0xe1, 0x1d, 0x45, 0xe1, 0x9d, 0xc5] {
+            assert_eq!(decoder.feed(byte), None);
+        }
+        assert_eq!(decoder.feed(0x1e).unwrap().ascii, Some(b'a'));
     }
 }
