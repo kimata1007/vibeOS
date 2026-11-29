@@ -40,8 +40,9 @@ The current baseline is the merged framebuffer handoff (PR #7). There are no ope
 | 16b | PS/2 mouse driver and packet input | Keyboard/i8042 setup (PR #27), IRQ dispatch (PR #25) | PR #28 open; CI passed |
 | 17 | PCI enumeration and device model | Physical/virtual memory; configuration mechanism access | PR #29 open; CI passed |
 | 18 | Framebuffer drawing primitives and bitmap font | Existing GOP framebuffer | PR #30 open; CI passed |
-| 19 | Block device layer and QEMU storage driver | PCI, DMA-safe memory | Planned |
-| 20 | Filesystem and file/directory operations | Block device layer | Planned |
+| 19a | Block-device geometry, I/O contract, and registry | Existing kernel memory and heap | PR #31 open; CI passed |
+| 19b | QEMU AHCI storage driver | PCI BAR mapping, DMA-safe memory | Planned |
+| 20 | Filesystem and file/directory operations | Block-device API and AHCI driver | Planned |
 | 21 | ELF user image loading and initial user-mode entry | GDT/TSS, paging, filesystem | Planned |
 | 22 | Task state and context switching | GDT/TSS, IDT, kernel stacks | Planned |
 | 23 | Timer-driven scheduler | Tasks, timer, interrupt-safe switching | Planned |
@@ -65,6 +66,7 @@ The current baseline is the merged framebuffer handoff (PR #7). There are no ope
 - Add process isolation only after page-table ownership and user-mode entry are validated. User applications depend on a stable syscall and file descriptor interface.
 - Bring up graphics primitives independently of windowing. The desktop depends on working keyboard/mouse events and a cooperative or preemptive task model.
 - Network protocols depend on a functioning PCI device path and packet buffers. User sockets are last because they depend on both the network stack and process/syscall interfaces.
+- Keep the block API independent of its transport. Establish logical block geometry, bounds checks, and a minimal registry before adding AHCI command lists and DMA structures; mount filesystems only over a QEMU-verified storage driver.
 
 ### Validation policy
 
@@ -99,3 +101,5 @@ PR #28 initializes the i8042 auxiliary port, sends mouse defaults and data-repor
 PR #29 accesses PCI configuration mechanism #1 through ports 0xCF8/0xCFC, checks vendor IDs, handles multifunction devices, and follows configured secondary bus numbers behind PCI-to-PCI bridges. It logs address, vendor/device IDs, class, revision, and header type during early single-core boot. Pure configuration-address bounds and header decoding are host-tested. QEMU q35/TCG reported five functions, including the host bridge, VGA adapter, and SATA controller. This is enumeration only; it does not assign resources, enable bus mastering, perform DMA, or attach drivers. CI run #36 passed on implementation commit `61b559a`; each later PR revision is rechecked.
 
 PR #30 factors raster operations into a host-testable Canvas over packed RGB/BGR pixels, adding clipped pixel/rectangle/line drawing and scaled 8x8 basic-Latin text. The QEMU splash screen uses these primitives to demonstrate a small desktop-themed panel. The embedded glyph table is a public-domain asset from dhepper/font8x8; no font library is linked. Local fmt, 23 host tests, both target builds, and both Clippy checks passed. QEMU 11.1.3 with OVMF/q35/TCG booted and a 1280×800 monitor screenshot showed the rendered text and shapes. This remains direct rendering without double buffering, alpha blending, or Unicode shaping. GitHub Actions run #38 passed on implementation commit `a2faa65`; each later PR revision is rechecked.
+
+PR #31 defines a variable logical-block geometry (supporting both 512-byte and 4 KiB devices), validates contiguous transfers and overflow-safe ranges, and adds a borrowed fixed-capacity registry with exclusive mutable access. Local fmt, 26 host tests, both target builds, and both Clippy checks passed. QEMU q35/TCG regression boot reached PCI enumeration and framebuffer rendering; no storage I/O is exercised by this interface-only change. Host tests cover multi-block reads/writes, read-only devices, invalid geometry, alignment, range overflow, missing IDs, and registry capacity. A concrete QEMU storage transport is the next PR; this interface alone does not claim persistent storage is available. GitHub Actions run #40 passed on implementation commit `a878a4b`; each later PR revision is rechecked.
