@@ -5,6 +5,16 @@ mod heap;
 
 pub use heap::{HeapInitError, LockedHeap};
 
+/// Compute the nearest integral divisor for the legacy 1.193182 MHz PIT clock.
+pub fn pit_divisor_for_frequency(frequency_hz: u32) -> Option<u16> {
+    const PIT_INPUT_HZ: u32 = 1_193_182;
+    if frequency_hz == 0 || frequency_hz > PIT_INPUT_HZ {
+        return None;
+    }
+    let divisor = (PIT_INPUT_HZ + frequency_hz / 2) / frequency_hz;
+    u16::try_from(divisor).ok()
+}
+
 #[repr(C)]
 pub struct BootInfo {
     pub memory_map: *const u8,
@@ -204,7 +214,9 @@ impl Framebuffer {
 
 #[cfg(test)]
 mod tests {
-    use super::{FrameTable, FrameTableError, parse_efi_memory_descriptor};
+    use super::{
+        FrameTable, FrameTableError, parse_efi_memory_descriptor, pit_divisor_for_frequency,
+    };
 
     #[test]
     fn parses_descriptor_fields_with_extended_stride() {
@@ -277,5 +289,19 @@ mod tests {
         frames.mark_available(0, 4).unwrap();
         assert_eq!(frames.allocate_contiguous(0), None);
         assert_eq!(frames.free_count(), 4);
+    }
+
+    #[test]
+    fn pit_divisor_rejects_unrepresentable_frequencies() {
+        assert_eq!(pit_divisor_for_frequency(0), None);
+        assert_eq!(pit_divisor_for_frequency(18), None);
+        assert_eq!(pit_divisor_for_frequency(1_193_183), None);
+    }
+
+    #[test]
+    fn pit_divisor_rounds_to_nearest_supported_count() {
+        assert_eq!(pit_divisor_for_frequency(19), Some(62_799));
+        assert_eq!(pit_divisor_for_frequency(100), Some(11_932));
+        assert_eq!(pit_divisor_for_frequency(1_193_182), Some(1));
     }
 }
