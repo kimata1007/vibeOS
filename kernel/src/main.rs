@@ -4,6 +4,7 @@
 use core::{arch::global_asm, panic::PanicInfo};
 
 mod framebuffer;
+mod logger;
 
 global_asm!(
     ".section .bss.stack,\"aw\",@nobits",
@@ -26,55 +27,24 @@ global_asm!(
 extern "C" fn kernel_main(info: *const vibeos_kernel::BootInfo) -> ! {
     // The loader stack and map remain reserved until the kernel no longer needs them.
     if !info.is_null() {
-        serial(b"VibeOS kernel entered after ExitBootServices\r\n");
+        logger::info(format_args!("VibeOS kernel entered after ExitBootServices"));
         let fb = unsafe { (*info).framebuffer };
         if unsafe { framebuffer::render(fb) } {
-            serial(b"Framebuffer rendered\r\n");
+            logger::info(format_args!("Framebuffer rendered"));
         } else {
-            serial(b"Framebuffer unavailable\r\n");
+            logger::error(format_args!("Framebuffer unavailable"));
         }
+    } else {
+        logger::error(format_args!("BootInfo pointer is null"));
     }
     loop {
         unsafe { core::arch::asm!("hlt", options(nomem, nostack)) };
     }
 }
 
-fn out(port: u16, value: u8) {
-    unsafe {
-        core::arch::asm!("out dx, al", in("dx") port, in("al") value, options(nomem, nostack, preserves_flags));
-    }
-}
-
-fn input(port: u16) -> u8 {
-    let value: u8;
-    unsafe {
-        core::arch::asm!("in al, dx", in("dx") port, out("al") value, options(nomem, nostack, preserves_flags));
-    }
-    value
-}
-
-fn serial(message: &[u8]) {
-    const COM: u16 = 0x3f8;
-    out(COM + 1, 0);
-    out(COM + 3, 0x80);
-    out(COM, 3);
-    out(COM + 1, 0);
-    out(COM + 3, 3);
-    out(COM + 2, 0xc7);
-    out(COM + 4, 0x0b);
-    for &byte in message {
-        for _ in 0..100000 {
-            if input(COM + 5) & 0x20 != 0 {
-                out(COM, byte);
-                break;
-            }
-            core::hint::spin_loop();
-        }
-    }
-}
-
 #[panic_handler]
-fn panic(_: &PanicInfo) -> ! {
+fn panic(info: &PanicInfo) -> ! {
+    logger::panic(format_args!("{info}"));
     loop {
         unsafe { core::arch::asm!("cli; hlt", options(nomem, nostack)) };
     }

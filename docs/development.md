@@ -21,3 +21,55 @@ Expected terminal: VibeOS kernel entered after ExitBootServices; Framebuffer ren
 Expected QEMU display: VIBEOS / KERNEL OK.
 
 These are expected outputs, not verified test results. The current implementation assumes QEMU/OVMF identity mappings, a free fixed load address, and a supported GOP mode. No allocator, independent page tables, IDT, filesystem or runtime services integration yet. The loader's memory and page tables must remain reserved. License is pending a project decision.
+
+## Desktop OS roadmap
+
+The current baseline is the merged framebuffer handoff (PR #7). There are no open pull requests or issues at the time this plan was prepared. The latest `main` CI run for commit `0bb1508` succeeded. This plan is ordered by implementation dependencies; each numbered item is intended to be a reviewable PR, and dependent PRs may target the preceding feature branch while it is under review.
+
+| Order | Feature / proposed PR | Depends on | State |
+| --- | --- | --- | --- |
+| 08 | Kernel logging and panic diagnostics | Current kernel handoff | In progress; PR #8 |
+| 09 | GDT and TSS | Kernel entry | Planned |
+| 10 | IDT and CPU exception handlers | GDT/TSS, logging | Planned |
+| 11 | Parse and reserve UEFI memory map; physical page allocator | BootInfo, exception diagnostics | Planned |
+| 12 | Kernel virtual memory and owned page tables | Physical allocator; preserve loader, kernel, stack, map, framebuffer | Planned |
+| 13 | Kernel heap allocator | Physical and virtual memory | Planned |
+| 14 | Interrupt controller and IRQ dispatch | IDT, GDT/TSS | Planned |
+| 15 | Timer and clock ticks | IRQ dispatch | Planned |
+| 16 | PS/2 keyboard and mouse drivers | IRQ dispatch, timer optional | Planned |
+| 17 | PCI enumeration and device model | Physical/virtual memory; configuration mechanism access | Planned |
+| 18 | Framebuffer drawing primitives and bitmap font | Existing GOP framebuffer | Planned |
+| 19 | Block device layer and QEMU storage driver | PCI, DMA-safe memory | Planned |
+| 20 | Filesystem and file/directory operations | Block device layer | Planned |
+| 21 | ELF user image loading and initial user-mode entry | GDT/TSS, paging, filesystem | Planned |
+| 22 | Task state and context switching | GDT/TSS, IDT, kernel stacks | Planned |
+| 23 | Timer-driven scheduler | Tasks, timer, interrupt-safe switching | Planned |
+| 24 | System call ABI and process lifecycle | User mode, scheduler, process address spaces | Planned |
+| 25 | User applications and terminal I/O | Syscalls, filesystem, input events | Planned |
+| 26 | Input event queue and pointer cursor | Keyboard/mouse, framebuffer primitives | Planned |
+| 27 | Window manager, widgets, desktop shell | User apps, graphics, input events | Planned |
+| 28 | File manager and text editor | Desktop shell, filesystem | Planned |
+| 29 | Network device driver and Ethernet | PCI, DMA-safe memory | Planned |
+| 30 | ARP, IPv4, ICMP, UDP | Ethernet | Planned |
+| 31 | TCP, DHCP, DNS | IPv4, UDP/TCP | Planned |
+| 32 | Socket API and user application networking | Syscalls, TCP/UDP, process lifecycle | Planned |
+
+### Dependency notes
+
+- Establish logging and panic diagnostics before exception handling so fatal CPU state can be reported. Keep early logging usable without heap allocation, interrupts, or locks.
+- Install GDT/TSS before IDT handlers that may use a dedicated exception stack. Parse the UEFI memory map while its descriptor format and reserved loader allocations are still available. Never reclaim the loader, kernel, active stack, BootInfo/map, or framebuffer ranges.
+- Build new page tables only after physical page allocation is reliable; explicitly map all live boot handoff regions before switching CR3. Add the heap after the kernel has a safe virtual mapping strategy.
+- Keep interrupt-controller setup separate from device drivers. Enable individual IRQ sources only after handlers and end-of-interrupt behavior are in place. Use the QEMU q35 machine's discoverable interrupt topology rather than assuming legacy PIC routing forever.
+- Add process isolation only after page-table ownership and user-mode entry are validated. User applications depend on a stable syscall and file descriptor interface.
+- Bring up graphics primitives independently of windowing. The desktop depends on working keyboard/mouse events and a cooperative or preemptive task model.
+- Network protocols depend on a functioning PCI device path and packet buffers. User sockets are last because they depend on both the network stack and process/syscall interfaces.
+
+### Validation policy
+
+For each PR, run formatting, target builds, Clippy, relevant host-side unit tests where code can be separated from privileged instructions, and QEMU/OVMF boot checks when the local toolchain and firmware are available. Record exact commands and observed results in the PR. CI currently checks formatting, shell syntax, both target builds, kernel ELF shape, and Clippy; extend it when pure parsing or protocol logic gains host-testable modules. Expected output is not evidence of a QEMU run. Do not mark hardware paths verified when only compilation passed.
+
+### Progress tracking
+
+Update the state table and dependency notes as PRs are opened, reviewed, changed, or merged. Keep implementation-specific boot assumptions and limitations alongside the feature that introduces them.
+
+PR #8 validation on the Apple Silicon development host: rustup-managed Rust 1.100.1 passed `cargo fmt --all -- --check`, both target builds via `bash scripts/build.sh`, and Clippy for the kernel and bootloader with `-D warnings`. QEMU 11.2.0 with OVMF, q35/TCG booted the kernel and printed the INFO messages over COM1; QEMU was intentionally stopped after 12 seconds because the kernel remains in its idle halt loop. The panic output path was compiled but not triggered during this boot check. The CI result is pending PR creation.
