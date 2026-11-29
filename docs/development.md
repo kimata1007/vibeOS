@@ -33,8 +33,8 @@ The current baseline is the merged framebuffer handoff (PR #7). There are no ope
 | 10 | IDT and CPU exception handlers | GDT/TSS (PR #20), logging | PR #21 open; CI passed |
 | 11 | Parse and reserve UEFI memory map; physical page allocator | BootInfo, exception diagnostics (PR #21) | PR #22 open; CI passed |
 | 12 | Kernel virtual memory and owned page tables | Physical allocator (PR #22); preserve live boot ranges | PR #23 open; CI passed |
-| 13 | Kernel heap allocator | Physical memory (PR #22), virtual memory (PR #23) | In progress; PR #24 |
-| 14 | Interrupt controller and IRQ dispatch | IDT, GDT/TSS | Planned |
+| 13 | Kernel heap allocator | Physical memory (PR #22), virtual memory (PR #23) | PR #24 open; CI passed |
+| 14 | Interrupt controller and IRQ dispatch | IDT (PR #21), GDT/TSS (PR #20) | In progress; PR #25 |
 | 15 | Timer and clock ticks | IRQ dispatch | Planned |
 | 16 | PS/2 keyboard and mouse drivers | IRQ dispatch, timer optional | Planned |
 | 17 | PCI enumeration and device model | Physical/virtual memory; configuration mechanism access | Planned |
@@ -83,3 +83,5 @@ PR #22 introduces a bounded early frame allocator for UEFI conventional memory b
 PR #23 replaces firmware page tables with a kernel-owned PML4, PDPT, and four page directories. It maps the low 4 GiB with 2 MiB writable identity pages and reserves six frames for those tables. The QEMU boot reached the framebuffer render after CR3 changed and logged the active PML4 at 0x100000. CI passed on commit `516f3cf`. This is an early mapping, not isolation: memory is writable/executable and only addresses below 4 GiB are covered.
 
 PR #24 adds a first-fit, coalescing free-list heap with a global spin lock. It uses a 1 MiB contiguous physical arena, enables Rust's `GlobalAlloc`, and smoke-tests `Vec`/`Box` allocation and deallocation after paging is active. Host tests cover alignment, reuse, coalescing, oversized requests, and one-time initialization.
+
+PR #25 begins with the legacy dual 8259A PIC used by QEMU q35 compatibility routing. It remaps IRQ0–15 to IDT vectors 32–47, leaves all lines masked until a handler is registered, sends EOIs after dispatch, and handles spurious IRQ7/15. QEMU verified the software INT stub/dispatcher/IRET path without enabling hardware interrupts; the PIT PR will verify real IRQ delivery.
