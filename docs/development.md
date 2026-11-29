@@ -38,7 +38,7 @@ The current baseline is the merged framebuffer handoff (PR #7). There are no ope
 | 15 | Timer and clock ticks | IRQ dispatch | In progress; PR #26 |
 | 16a | PS/2 keyboard driver and scan-code input queue | IRQ dispatch (PR #25), controller I/O | PR #27 open; CI passed |
 | 16b | PS/2 mouse driver and packet input | Keyboard/i8042 setup (PR #27), IRQ dispatch (PR #25) | PR #28 open; CI passed |
-| 17 | PCI enumeration and device model | Physical/virtual memory; configuration mechanism access | Planned |
+| 17 | PCI enumeration and device model | Physical/virtual memory; configuration mechanism access | In progress; PR #29 |
 | 18 | Framebuffer drawing primitives and bitmap font | Existing GOP framebuffer | Planned |
 | 19 | Block device layer and QEMU storage driver | PCI, DMA-safe memory | Planned |
 | 20 | Filesystem and file/directory operations | Block device layer | Planned |
@@ -95,3 +95,5 @@ PR #26 local validation on Apple Silicon: `cargo fmt --all -- --check`, `cargo t
 PR #27 initializes the first i8042 port, enables set-2-to-set-1 translation, requests keyboard scan-code reporting, registers IRQ1, and buffers incoming bytes in a bounded single-producer/single-consumer ring. The host-testable decoder recognizes common set-1 keys, extended prefixes, press/release state, shift, caps lock, and the complete Pause sequence. The idle kernel loop drains queued scan codes to COM1 for bring-up verification. QEMU monitor `sendkey a` produced make code `0x1e` and break code `0x9e` on serial. The queue is intentionally raw scan codes; GUI key events and layout handling come later. CI run #32 passed on implementation commit `9fa2246`; each later PR revision is rechecked.
 
 PR #28 initializes the i8042 auxiliary port, sends mouse defaults and data-reporting commands, registers PIC IRQ12, and drains auxiliary bytes into a bounded queue. A host-testable three-byte decoder validates packet sync, buttons, signed movement deltas, and overflow. QEMU monitor `mouse_move 10 20` produced `dx=10 dy=-20`; `mouse_button 1` / `mouse_button 0` produced left-button press/release packets. Coordinates are raw relative deltas (PS/2 positive Y points upward); cursor tracking and pointer events will be added with the graphics/input work. CI run #34 passed on implementation commit `dd2c2e9`; each later PR revision is rechecked.
+
+PR #29 accesses PCI configuration mechanism #1 through ports 0xCF8/0xCFC, checks vendor IDs, handles multifunction devices, and follows configured secondary bus numbers behind PCI-to-PCI bridges. It logs address, vendor/device IDs, class, revision, and header type during early single-core boot. Pure configuration-address bounds and header decoding are host-tested. QEMU q35/TCG reported five functions, including the host bridge, VGA adapter, and SATA controller. This is enumeration only; it does not assign resources, enable bus mastering, perform DMA, or attach drivers. CI result will be recorded after the PR run completes.

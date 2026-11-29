@@ -12,6 +12,7 @@ mod interrupts;
 mod keyboard;
 mod logger;
 mod mouse;
+mod pci;
 mod physical_memory;
 mod pic;
 mod timer;
@@ -148,6 +149,10 @@ extern "C" fn kernel_main(info: *const vibeos_kernel::BootInfo) -> ! {
         Ok(()) => logger::info(format_args!("PS/2 mouse initialized on IRQ12")),
         Err(error) => logger::error(format_args!("PS/2 mouse initialization failed: {error:?}")),
     }
+
+    // SAFETY: boot is single-core; no other PCI configuration-space users exist yet.
+    let pci_count = unsafe { pci::enumerate_and_log() };
+    logger::info(format_args!("PCI functions enumerated: {pci_count}"));
 
     // SAFETY: the IDT and PIC are active, the kernel owns the PIT ports, and
     // the IRQ0 callback only updates an atomic counter.
