@@ -456,6 +456,268 @@ pub fn parse_fat_directory_entry(data: &[u8; 32]) -> Option<FatDirectoryEntry> {
     })
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Fat16Error {
+    Device(BlockError),
+    UnsupportedBlockSize,
+    InvalidMbr,
+    InvalidVolume,
+    InvalidPath,
+    NotFound,
+    NotDirectory,
+    IsDirectory,
+    InvalidClusterChain,
+    BufferTooSmall,
+}
+
+#[derive(Clone, Copy)]
+enum FatDirectory {
+    Root,
+    Cluster(u16),
+}
+
+/// Read-only FAT16 view over a block device, with bounded cluster-chain walks.
+pub struct Fat16<'a> {
+    device: &'a mut dyn BlockDevice,
+    volume: Fat16Volume,
+}
+
+impl<'a> Fat16<'a> {
+    pub fn mount(device: &'a mut dyn BlockDevice) -> Result<Self, Fat16Error> {
+        let geometry = device.geometry();
+        if geometry.block_size() != 512 {
+            return Err(Fat16Error::UnsupportedBlockSize);
+        }
+        let mut sector = [0u8; 512];
+        device
+            .read_blocks(0, &mut sector)
+            .map_err(Fat16Error::Device)?;
+        let partition =
+            parse_mbr_partition(&sector, geometry.block_count()).ok_or(Fat16Error::InvalidMbr)?;
+        let volume_lba = partition.start_lba as u64;
+        device
+            .read_blocks(volume_lba, &mut sector)
+            .map_err(Fat16Error::Device)?;
+        let volume = parse_fat16_bpb(&sector, partition, geometry.block_size())
+            .ok_or(Fat16Error::InvalidVolume)?;
+        Ok(Self { device, volume })
+    }
+
+    pub const fn volume(&self) -> Fat16Volume {
+        self.volume
+    }
+
+    /// Read a file addressed by an array of uppercase 8.3 names, e.g.
+    /// `&[*b"EFI        ", *b"BOOT       ", *b"BOOTX64 EFI"]`.
+    pub fn read_file(&mut self, path: &[[u8; 11]], output: &mut [u8]) -> Result<usize, Fat16Error> {
+        if path.is_empty()
+            || path
+                .iter()
+                .any(|name| name[0] == 0 || name[0] == b'/' || name[0] == b'\\')
+        {
+            return Err(Fat16Error::InvalidPath);
+        }
+        let mut directory = FatDirectory::Root;
+        for name in &path[..path.len() - 1] {
+            let entry = self
+                .find_entry(&directory, name)?
+                .ok_or(Fat16Error::NotFound)?;
+            if entry.attributes & 0x10 == 0 {
+                return Err(Fat16Error::NotDirectory);
+            }
+            directory = FatDirectory::Cluster(entry.first_cluster);
+        }
+        let entry = self
+            .find_entry(&directory, &path[path.len() - 1])?
+            .ok_or(Fat16Error::NotFound)?;
+        if entry.attributes & 0x10 != 0 {
+            return Err(Fat16Error::IsDirectory);
+        }
+        let length = usize::try_from(entry.file_size).map_err(|_| Fat16Error::BufferTooSmall)?;
+        if output.len() < length {
+            return Err(Fat16Error::BufferTooSmall);
+        }
+        if length == 0 {
+            return Ok(0);
+        }
+        let mut current = entry.first_cluster;
+        let mut remaining = length;
+        let mut output_offset = 0;
+        let bytes_per_cluster = self.volume.sectors_per_cluster as usize * 512;
+        let needed_clusters = length.div_ceil(bytes_per_cluster) as u32;
+        self.validate_chain(current, needed_clusters)?;
+        for cluster_index in 0..needed_clusters {
+            for sector_index in 0..self.volume.sectors_per_cluster {
+                let lba = self.cluster_lba(current)? + sector_index as u64;
+                let mut sector = [0u8; 512];
+                self.device
+                    .read_blocks(lba, &mut sector)
+                    .map_err(Fat16Error::Device)?;
+                let count = remaining.min(sector.len());
+                output[output_offset..output_offset + count].copy_from_slice(&sector[..count]);
+                output_offset += count;
+                remaining -= count;
+                if remaining == 0 {
+                    return Ok(length);
+                }
+            }
+            if cluster_index + 1 < needed_clusters {
+                current = self
+                    .next_cluster(current)?
+                    .ok_or(Fat16Error::InvalidClusterChain)?;
+            }
+        }
+        Err(Fat16Error::InvalidClusterChain)
+    }
+
+    fn find_entry(
+        &mut self,
+        directory: &FatDirectory,
+        short_name: &[u8; 11],
+    ) -> Result<Option<FatDirectoryEntry>, Fat16Error> {
+        let mut sector = [0u8; 512];
+        match *directory {
+            FatDirectory::Root => {
+                for index in 0..self.volume.root_directory_sectors {
+                    let lba = self.volume.root_directory_lba() + index as u64;
+                    self.device
+                        .read_blocks(lba, &mut sector)
+                        .map_err(Fat16Error::Device)?;
+                    if let Some(entry) = find_short_name(&sector, short_name) {
+                        return Ok(entry);
+                    }
+                    if sector.as_chunks::<32>().0.iter().any(|entry| entry[0] == 0) {
+                        return Ok(None);
+                    }
+                }
+                Ok(None)
+            }
+            FatDirectory::Cluster(mut current) => {
+                let mut slow = Some(current);
+                let mut fast = Some(current);
+                for _ in 0..self.volume.cluster_count {
+                    let cluster_lba = self.cluster_lba(current)?;
+                    for sector_index in 0..self.volume.sectors_per_cluster {
+                        self.device
+                            .read_blocks(cluster_lba + sector_index as u64, &mut sector)
+                            .map_err(Fat16Error::Device)?;
+                        if let Some(entry) = find_short_name(&sector, short_name) {
+                            return Ok(entry);
+                        }
+                        if sector.as_chunks::<32>().0.iter().any(|entry| entry[0] == 0) {
+                            return Ok(None);
+                        }
+                    }
+                    let Some(next) = self.next_cluster(current)? else {
+                        return Ok(None);
+                    };
+                    current = next;
+                    slow = match slow {
+                        Some(cluster) => self.next_cluster(cluster)?,
+                        None => None,
+                    };
+                    fast = match fast {
+                        Some(cluster) => self.next_cluster(cluster)?,
+                        None => None,
+                    };
+                    fast = match fast {
+                        Some(cluster) => self.next_cluster(cluster)?,
+                        None => None,
+                    };
+                    if slow.is_some() && slow == fast {
+                        return Err(Fat16Error::InvalidClusterChain);
+                    }
+                }
+                Err(Fat16Error::InvalidClusterChain)
+            }
+        }
+    }
+
+    fn cluster_lba(&self, cluster: u16) -> Result<u64, Fat16Error> {
+        if cluster < 2 || cluster as u32 >= self.volume.cluster_count + 2 {
+            return Err(Fat16Error::InvalidClusterChain);
+        }
+        let data_start =
+            self.volume.root_directory_lba() + self.volume.root_directory_sectors as u64;
+        let lba = data_start + (cluster as u64 - 2) * self.volume.sectors_per_cluster as u64;
+        let end = lba + self.volume.sectors_per_cluster as u64;
+        let volume_end = self.volume.partition_start as u64 + self.volume.total_sectors as u64;
+        if end > volume_end {
+            return Err(Fat16Error::InvalidClusterChain);
+        }
+        Ok(lba)
+    }
+
+    fn next_cluster(&mut self, cluster: u16) -> Result<Option<u16>, Fat16Error> {
+        if cluster < 2 || cluster as u32 >= self.volume.cluster_count + 2 {
+            return Err(Fat16Error::InvalidClusterChain);
+        }
+        let byte_offset = cluster as u32 * 2;
+        let fat_lba = self.volume.partition_start as u64
+            + self.volume.reserved_sectors as u64
+            + (byte_offset / 512) as u64;
+        let mut sector = [0u8; 512];
+        self.device
+            .read_blocks(fat_lba, &mut sector)
+            .map_err(Fat16Error::Device)?;
+        let offset = (byte_offset % 512) as usize;
+        let value = u16::from_le_bytes([sector[offset], sector[offset + 1]]);
+        match value {
+            0xfff8..=0xffff => Ok(None),
+            2..=0xffef if (value as u32) < self.volume.cluster_count + 2 => Ok(Some(value)),
+            _ => Err(Fat16Error::InvalidClusterChain),
+        }
+    }
+
+    fn validate_chain(&mut self, start: u16, required: u32) -> Result<(), Fat16Error> {
+        if required == 0 || required > self.volume.cluster_count {
+            return Err(Fat16Error::InvalidClusterChain);
+        }
+        let mut current = start;
+        let mut slow = Some(start);
+        let mut fast = Some(start);
+        for index in 0..required {
+            self.cluster_lba(current)?;
+            if index + 1 == required {
+                return Ok(());
+            }
+            current = self
+                .next_cluster(current)?
+                .ok_or(Fat16Error::InvalidClusterChain)?;
+            slow = match slow {
+                Some(cluster) => self.next_cluster(cluster)?,
+                None => None,
+            };
+            fast = match fast {
+                Some(cluster) => self.next_cluster(cluster)?,
+                None => None,
+            };
+            fast = match fast {
+                Some(cluster) => self.next_cluster(cluster)?,
+                None => None,
+            };
+            if slow.is_some() && slow == fast {
+                return Err(Fat16Error::InvalidClusterChain);
+            }
+        }
+        Err(Fat16Error::InvalidClusterChain)
+    }
+}
+
+fn find_short_name(sector: &[u8; 512], name: &[u8; 11]) -> Option<Option<FatDirectoryEntry>> {
+    for raw in sector.as_chunks::<32>().0 {
+        if raw[0] == 0 {
+            return Some(None);
+        }
+        if let Some(entry) = parse_fat_directory_entry(raw)
+            && &entry.short_name == name
+        {
+            return Some(Some(entry));
+        }
+    }
+    None
+}
+
 /// Build a PCI configuration mechanism #1 address for an aligned register.
 pub fn pci_config_address(bus: u8, device: u8, function: u8, offset: u8) -> Option<u32> {
     if device >= 32 || function >= 8 || offset > 0xfc || offset & 3 != 0 {
@@ -704,11 +966,146 @@ impl Framebuffer {
 #[cfg(test)]
 mod tests {
     use super::{
-        AtaIdentify, Fat16Volume, FrameTable, FrameTableError, MbrPartition, PciAddress,
-        Ps2MouseDecoder, Set1Decoder, decode_pci_function, parse_ata_identify,
-        parse_efi_memory_descriptor, parse_fat_directory_entry, parse_fat16_bpb,
-        parse_mbr_partition, pci_config_address, pit_divisor_for_frequency,
+        AtaIdentify, BlockDevice, BlockError, BlockGeometry, Fat16, Fat16Error, Fat16Volume,
+        FrameTable, FrameTableError, MbrPartition, PciAddress, Ps2MouseDecoder, Set1Decoder,
+        decode_pci_function, parse_ata_identify, parse_efi_memory_descriptor,
+        parse_fat_directory_entry, parse_fat16_bpb, parse_mbr_partition, pci_config_address,
+        pit_divisor_for_frequency,
     };
+
+    struct SparseDisk {
+        sectors: [(u64, [u8; 512]); 7],
+    }
+
+    impl SparseDisk {
+        fn new() -> Self {
+            Self {
+                sectors: [(u64::MAX, [0; 512]); 7],
+            }
+        }
+
+        fn set_sector(&mut self, lba: u64, data: [u8; 512]) {
+            let slot = self
+                .sectors
+                .iter_mut()
+                .find(|(sector_lba, _)| *sector_lba == u64::MAX)
+                .unwrap();
+            *slot = (lba, data);
+        }
+
+        fn make_fat16() -> Self {
+            let mut disk = Self::new();
+            let mut mbr = [0u8; 512];
+            mbr[450] = 0x06;
+            mbr[454..458].copy_from_slice(&1u32.to_le_bytes());
+            mbr[458..462].copy_from_slice(&4104u32.to_le_bytes());
+            mbr[510] = 0x55;
+            mbr[511] = 0xaa;
+            disk.set_sector(0, mbr);
+
+            let mut bpb = [0u8; 512];
+            bpb[11..13].copy_from_slice(&512u16.to_le_bytes());
+            bpb[13] = 1;
+            bpb[14..16].copy_from_slice(&1u16.to_le_bytes());
+            bpb[16] = 1;
+            bpb[17..19].copy_from_slice(&16u16.to_le_bytes());
+            bpb[32..36].copy_from_slice(&4104u32.to_le_bytes());
+            bpb[22..24].copy_from_slice(&16u16.to_le_bytes());
+            bpb[510] = 0x55;
+            bpb[511] = 0xaa;
+            disk.set_sector(1, bpb);
+
+            let mut fat = [0u8; 512];
+            for (cluster, next) in [(4usize, 0xffffu16), (5, 6), (6, 0xfff8)] {
+                fat[cluster * 2..cluster * 2 + 2].copy_from_slice(&next.to_le_bytes());
+            }
+            disk.set_sector(2, fat);
+
+            let mut root = [0u8; 512];
+            root[..11].copy_from_slice(b"DIR        ");
+            root[11] = 0x10;
+            root[26..28].copy_from_slice(&4u16.to_le_bytes());
+            disk.set_sector(18, root);
+
+            let mut directory = [0u8; 512];
+            directory[..11].copy_from_slice(b"TEST    TXT");
+            directory[11] = 0x20;
+            directory[26..28].copy_from_slice(&5u16.to_le_bytes());
+            directory[28..32].copy_from_slice(&600u32.to_le_bytes());
+            disk.set_sector(21, directory);
+
+            disk.set_sector(22, [b'A'; 512]);
+            disk.set_sector(23, [b'B'; 512]);
+            disk
+        }
+    }
+
+    impl BlockDevice for SparseDisk {
+        fn geometry(&self) -> BlockGeometry {
+            BlockGeometry::new(4105, 512).unwrap()
+        }
+
+        fn read_blocks(&mut self, start: u64, buffer: &mut [u8]) -> Result<(), BlockError> {
+            self.geometry().validate_transfer(start, buffer.len())?;
+            for (index, sector) in buffer.chunks_exact_mut(512).enumerate() {
+                let lba = start + index as u64;
+                match self
+                    .sectors
+                    .iter()
+                    .find(|(stored_lba, _)| *stored_lba == lba)
+                {
+                    Some((_, data)) => sector.copy_from_slice(data),
+                    None => sector.fill(0),
+                }
+            }
+            Ok(())
+        }
+
+        fn write_blocks(&mut self, _: u64, _: &[u8]) -> Result<(), BlockError> {
+            Err(BlockError::ReadOnly)
+        }
+    }
+
+    #[test]
+    fn fat16_reads_file_through_directory_and_cluster_chain() {
+        let mut disk = SparseDisk::make_fat16();
+        let mut filesystem = Fat16::mount(&mut disk).unwrap();
+        let path = [*b"DIR        ", *b"TEST    TXT"];
+        let mut contents = [0u8; 600];
+        assert_eq!(filesystem.read_file(&path, &mut contents), Ok(600));
+        assert!(contents[..512].iter().all(|byte| *byte == b'A'));
+        assert!(contents[512..].iter().all(|byte| *byte == b'B'));
+    }
+
+    #[test]
+    fn fat16_file_read_rejects_small_buffers_missing_paths_and_bad_chains() {
+        let mut disk = SparseDisk::make_fat16();
+        let mut filesystem = Fat16::mount(&mut disk).unwrap();
+        let path = [*b"DIR        ", *b"TEST    TXT"];
+        assert_eq!(
+            filesystem.read_file(&path, &mut [0u8; 599]),
+            Err(Fat16Error::BufferTooSmall)
+        );
+        assert_eq!(
+            filesystem.read_file(&[*b"MISSING TXT"], &mut [0u8; 1]),
+            Err(Fat16Error::NotFound)
+        );
+        drop(filesystem);
+
+        let mut disk = SparseDisk::make_fat16();
+        let fat = &mut disk
+            .sectors
+            .iter_mut()
+            .find(|(lba, _)| *lba == 2)
+            .unwrap()
+            .1;
+        fat[10..12].copy_from_slice(&5u16.to_le_bytes());
+        let mut filesystem = Fat16::mount(&mut disk).unwrap();
+        assert_eq!(
+            filesystem.read_file(&path, &mut [0u8; 600]),
+            Err(Fat16Error::InvalidClusterChain)
+        );
+    }
 
     #[test]
     fn parses_descriptor_fields_with_extended_stride() {
