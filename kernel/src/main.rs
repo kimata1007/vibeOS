@@ -11,6 +11,7 @@ mod gdt;
 mod interrupts;
 mod keyboard;
 mod logger;
+mod mouse;
 mod physical_memory;
 mod pic;
 mod timer;
@@ -142,6 +143,12 @@ extern "C" fn kernel_main(info: *const vibeos_kernel::BootInfo) -> ! {
         )),
     }
 
+    // SAFETY: IDT and PIC are installed, and CPU interrupts remain disabled.
+    match unsafe { mouse::initialize() } {
+        Ok(()) => logger::info(format_args!("PS/2 mouse initialized on IRQ12")),
+        Err(error) => logger::error(format_args!("PS/2 mouse initialization failed: {error:?}")),
+    }
+
     // SAFETY: the IDT and PIC are active, the kernel owns the PIT ports, and
     // the IRQ0 callback only updates an atomic counter.
     match unsafe { timer::initialize(100) } {
@@ -157,6 +164,10 @@ extern "C" fn kernel_main(info: *const vibeos_kernel::BootInfo) -> ! {
             logger::info(format_args!(
                 "Keyboard queue status: pending={pending}, dropped={}",
                 keyboard::dropped_scancodes()
+            ));
+            logger::info(format_args!(
+                "Mouse input bytes dropped: {}",
+                mouse::dropped_bytes()
             ));
         }
         Err(error) => logger::error(format_args!("PIT initialization failed: {error:?}")),
@@ -177,6 +188,12 @@ extern "C" fn kernel_main(info: *const vibeos_kernel::BootInfo) -> ! {
     loop {
         if let Some(scancode) = keyboard::pop_scancode() {
             logger::info(format_args!("PS/2 keyboard scancode: {scancode:#04x}"));
+        }
+        if let Some(packet) = mouse::pop_packet() {
+            logger::info(format_args!(
+                "PS/2 mouse packet: dx={} dy={} buttons={:#05b} overflow={}",
+                packet.delta_x, packet.delta_y, packet.buttons, packet.overflow
+            ));
         }
         unsafe { core::arch::asm!("hlt", options(nomem, nostack)) };
     }

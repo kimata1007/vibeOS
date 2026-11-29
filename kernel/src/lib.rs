@@ -158,6 +158,70 @@ fn set1_ascii(code: u8, shifted: bool, caps_lock: bool) -> Option<u8> {
     })
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MousePacket {
+    pub buttons: u8,
+    pub delta_x: i16,
+    pub delta_y: i16,
+    pub overflow: bool,
+}
+
+pub struct Ps2MouseDecoder {
+    bytes: [u8; 3],
+    index: u8,
+}
+
+impl Ps2MouseDecoder {
+    pub const fn new() -> Self {
+        Self {
+            bytes: [0; 3],
+            index: 0,
+        }
+    }
+
+    pub fn feed(&mut self, byte: u8) -> Option<MousePacket> {
+        if self.index == 0 {
+            if byte & 0x08 == 0 {
+                return None;
+            }
+            self.bytes[0] = byte;
+            self.index = 1;
+            return None;
+        }
+        self.bytes[self.index as usize] = byte;
+        self.index += 1;
+        if self.index != 3 {
+            return None;
+        }
+        self.index = 0;
+
+        let header = self.bytes[0];
+        let overflow = header & 0xc0 != 0;
+        let delta_x = signed_mouse_delta(self.bytes[1], header & 0x10 != 0);
+        let delta_y = signed_mouse_delta(self.bytes[2], header & 0x20 != 0);
+        Some(MousePacket {
+            buttons: header & 0x07,
+            delta_x: if overflow { 0 } else { delta_x },
+            delta_y: if overflow { 0 } else { delta_y },
+            overflow,
+        })
+    }
+}
+
+impl Default for Ps2MouseDecoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn signed_mouse_delta(byte: u8, negative: bool) -> i16 {
+    if negative {
+        byte as i16 - 256
+    } else {
+        byte as i16
+    }
+}
+
 #[repr(C)]
 pub struct BootInfo {
     pub memory_map: *const u8,
@@ -358,7 +422,7 @@ impl Framebuffer {
 #[cfg(test)]
 mod tests {
     use super::{
-        FrameTable, FrameTableError, Set1Decoder, parse_efi_memory_descriptor,
+        FrameTable, FrameTableError, Ps2MouseDecoder, Set1Decoder, parse_efi_memory_descriptor,
         pit_divisor_for_frequency,
     };
 
@@ -487,5 +551,38 @@ mod tests {
             assert_eq!(decoder.feed(byte), None);
         }
         assert_eq!(decoder.feed(0x1e).unwrap().ascii, Some(b'a'));
+    }
+
+    #[test]
+    fn ps2_mouse_decoder_tracks_buttons_and_signed_deltas() {
+        let mut decoder = Ps2MouseDecoder::default();
+        assert_eq!(decoder.feed(0x00), None); // Not a packet header.
+        assert_eq!(decoder.feed(0x19), None); // Left button, negative X.
+        assert_eq!(decoder.feed(0xfe), None);
+        assert_eq!(
+            decoder.feed(0x03),
+            Some(super::MousePacket {
+                buttons: 1,
+                delta_x: -2,
+                delta_y: 3,
+                overflow: false,
+            })
+        );
+    }
+
+    #[test]
+    fn ps2_mouse_decoder_discards_motion_when_overflow_is_set() {
+        let mut decoder = Ps2MouseDecoder::default();
+        decoder.feed(0x48); // Header bit 6: X overflow.
+        decoder.feed(0x7f);
+        assert_eq!(
+            decoder.feed(0x7f).unwrap(),
+            super::MousePacket {
+                buttons: 0,
+                delta_x: 0,
+                delta_y: 0,
+                overflow: true,
+            }
+        );
     }
 }
