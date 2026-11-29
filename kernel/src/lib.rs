@@ -222,6 +222,74 @@ fn signed_mouse_delta(byte: u8, negative: bool) -> i16 {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PciAddress {
+    pub bus: u8,
+    pub device: u8,
+    pub function: u8,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PciFunction {
+    pub address: PciAddress,
+    pub vendor_id: u16,
+    pub device_id: u16,
+    pub revision: u8,
+    pub programming_interface: u8,
+    pub subclass: u8,
+    pub class_code: u8,
+    pub header_type: u8,
+    pub secondary_bus: Option<u8>,
+}
+
+/// Build a PCI configuration mechanism #1 address for an aligned register.
+pub fn pci_config_address(bus: u8, device: u8, function: u8, offset: u8) -> Option<u32> {
+    if device >= 32 || function >= 8 || offset > 0xfc || offset & 3 != 0 {
+        return None;
+    }
+    Some(
+        0x8000_0000
+            | ((bus as u32) << 16)
+            | ((device as u32) << 11)
+            | ((function as u32) << 8)
+            | offset as u32,
+    )
+}
+
+/// Decode common PCI configuration header dwords and bridge bus numbers.
+pub fn decode_pci_function(
+    address: PciAddress,
+    id: u32,
+    class_revision: u32,
+    header_types: u32,
+    bridge_buses: u32,
+) -> Option<PciFunction> {
+    let vendor_id = id as u16;
+    if vendor_id == u16::MAX {
+        return None;
+    }
+    let class_code = (class_revision >> 24) as u8;
+    let subclass = (class_revision >> 16) as u8;
+    let is_pci_bridge = class_code == 0x06 && subclass == 0x04;
+    let secondary = (bridge_buses >> 8) as u8;
+    let subordinate = (bridge_buses >> 16) as u8;
+    Some(PciFunction {
+        address,
+        vendor_id,
+        device_id: (id >> 16) as u16,
+        revision: class_revision as u8,
+        programming_interface: (class_revision >> 8) as u8,
+        subclass,
+        class_code,
+        header_type: (header_types >> 16) as u8,
+        secondary_bus: if is_pci_bridge && secondary != 0 && secondary <= subordinate {
+            Some(secondary)
+        } else {
+            None
+        },
+    })
+}
+
 #[repr(C)]
 pub struct BootInfo {
     pub memory_map: *const u8,
@@ -422,8 +490,8 @@ impl Framebuffer {
 #[cfg(test)]
 mod tests {
     use super::{
-        FrameTable, FrameTableError, Ps2MouseDecoder, Set1Decoder, parse_efi_memory_descriptor,
-        pit_divisor_for_frequency,
+        FrameTable, FrameTableError, PciAddress, Ps2MouseDecoder, Set1Decoder, decode_pci_function,
+        parse_efi_memory_descriptor, pci_config_address, pit_divisor_for_frequency,
     };
 
     #[test]
@@ -584,5 +652,33 @@ mod tests {
                 overflow: true,
             }
         );
+    }
+
+    #[test]
+    fn pci_config_address_checks_register_coordinates() {
+        assert_eq!(pci_config_address(2, 3, 1, 0x10), Some(0x8002_1910));
+        assert_eq!(pci_config_address(0, 32, 0, 0), None);
+        assert_eq!(pci_config_address(0, 0, 8, 0), None);
+        assert_eq!(pci_config_address(0, 0, 0, 0x11), None);
+    }
+
+    #[test]
+    fn pci_header_decoder_extracts_identity_and_bridge_bus() {
+        let address = PciAddress {
+            bus: 0,
+            device: 1,
+            function: 0,
+        };
+        let function =
+            decode_pci_function(address, 0x1234_8086, 0x0604_0102, 0x0001_0080, 0x0003_0200)
+                .unwrap();
+        assert_eq!(function.vendor_id, 0x8086);
+        assert_eq!(function.device_id, 0x1234);
+        assert_eq!(function.revision, 2);
+        assert_eq!(function.class_code, 0x06);
+        assert_eq!(function.subclass, 0x04);
+        assert_eq!(function.header_type, 1);
+        assert_eq!(function.secondary_bus, Some(2));
+        assert_eq!(decode_pci_function(address, u32::MAX, 0, 0, 0), None);
     }
 }
