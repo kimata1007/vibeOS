@@ -1,8 +1,11 @@
 #![no_std]
 
 //! Shared boot handoff ABI. Addresses remain valid while loader memory is reserved.
+mod font8x8;
+mod graphics;
 mod heap;
 
+pub use graphics::{Canvas, PixelFormat};
 pub use heap::{HeapInitError, LockedHeap};
 
 /// Compute the nearest integral divisor for the legacy 1.193182 MHz PIT clock.

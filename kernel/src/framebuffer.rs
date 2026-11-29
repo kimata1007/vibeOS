@@ -1,71 +1,5 @@
-//! Direct framebuffer rendering: no UEFI calls.
-use vibeos_kernel::Framebuffer;
-
-struct Screen(Framebuffer);
-impl Screen {
-    fn pixel(&self, x: u32, y: u32, rgb: [u8; 3]) {
-        let fb = &self.0;
-        if x >= fb.width || y >= fb.height {
-            return;
-        }
-        let [r, g, b] = rgb;
-        let bytes = if fb.format == 0 {
-            [r, g, b, 0]
-        } else {
-            [b, g, r, 0]
-        };
-        let offset = (y as usize * fb.stride as usize + x as usize) * 4;
-        // SAFETY: caller validated framebuffer bounds and identity-mapped writable VRAM.
-        unsafe {
-            core::ptr::write_volatile(
-                (fb.base as usize + offset) as *mut u32,
-                u32::from_le_bytes(bytes),
-            );
-        }
-    }
-
-    fn fill(&self, color: [u8; 3]) {
-        for y in 0..self.0.height {
-            for x in 0..self.0.width {
-                self.pixel(x, y, color);
-            }
-        }
-    }
-
-    fn text(&self, mut x: u32, y: u32, message: &[u8], color: [u8; 3], scale: u32) {
-        for &ch in message {
-            for (row, bits) in glyph(ch).iter().enumerate() {
-                for col in 0..5 {
-                    if bits & (1 << (4 - col)) == 0 {
-                        continue;
-                    }
-                    for dy in 0..scale {
-                        for dx in 0..scale {
-                            self.pixel(x + col * scale + dx, y + row as u32 * scale + dy, color);
-                        }
-                    }
-                }
-            }
-            x += 6 * scale;
-        }
-    }
-}
-
-fn glyph(ch: u8) -> [u8; 7] {
-    match ch {
-        b'V' => [17, 17, 17, 17, 17, 10, 4],
-        b'I' => [31, 4, 4, 4, 4, 4, 31],
-        b'B' => [30, 17, 17, 30, 17, 17, 30],
-        b'E' => [31, 16, 16, 30, 16, 16, 31],
-        b'O' => [14, 17, 17, 17, 17, 17, 14],
-        b'S' => [15, 16, 16, 14, 1, 1, 30],
-        b'K' => [17, 18, 20, 24, 20, 18, 17],
-        b'R' => [30, 17, 17, 30, 20, 18, 17],
-        b'N' => [17, 25, 25, 21, 19, 19, 17],
-        b'L' => [16, 16, 16, 16, 16, 16, 31],
-        _ => [0; 7],
-    }
-}
+//! Direct drawing into the UEFI-provided, packed 32-bit framebuffer.
+use vibeos_kernel::{Canvas, Framebuffer, PixelFormat};
 
 /// # Safety
 /// The framebuffer must be writable, identity-mapped, and owned exclusively by the kernel.
@@ -73,9 +7,63 @@ pub unsafe fn render(fb: Framebuffer) -> bool {
     if !fb.valid() {
         return false;
     }
-    let screen = Screen(fb);
-    screen.fill([12, 19, 27]);
-    screen.text(24, 24, b"VIBEOS", [230, 242, 255], 4);
-    screen.text(24, 68, b"KERNEL OK", [95, 220, 165], 2);
+    let format = if fb.format == 0 {
+        PixelFormat::Rgb
+    } else {
+        PixelFormat::Bgr
+    };
+    let pixel_count = fb.size / core::mem::size_of::<u32>();
+    // SAFETY: caller guarantees a writable framebuffer of fb.size bytes; valid() checks that
+    // width, height, stride, and pixel format fit this range. The kernel is its only writer.
+    let pixels = unsafe { core::slice::from_raw_parts_mut(fb.base as *mut u32, pixel_count) };
+    let Some(mut canvas) = Canvas::new(pixels, fb.width, fb.height, fb.stride, format) else {
+        return false;
+    };
+
+    let (width, height) = canvas.dimensions();
+    canvas.clear([13, 20, 32]);
+    canvas.fill_rect(0, 0, width, 48, [25, 37, 55]);
+    canvas.fill_rect(0, 46, width, 2, [64, 196, 178]);
+    canvas.draw_text(22, 14, b"VIBEOS DESKTOP", [241, 246, 252], 2);
+
+    let panel_width = width.saturating_sub(48).min(600);
+    let panel_height = height.saturating_sub(100).min(300);
+    canvas.fill_rect(24, 76, panel_width, panel_height, [24, 34, 49]);
+    canvas.stroke_rect(24, 76, panel_width, panel_height, [50, 67, 86]);
+    canvas.draw_text(42, 96, b"Framebuffer graphics", [230, 238, 248], 2);
+    canvas.draw_text(
+        42,
+        122,
+        b"2D primitives and 8x8 bitmap font",
+        [155, 177, 199],
+        1,
+    );
+
+    let tile_y = 158;
+    let tile_width = 72;
+    for (index, color) in [
+        [64, 196, 178],
+        [111, 168, 220],
+        [240, 176, 95],
+        [224, 107, 125],
+    ]
+    .iter()
+    .enumerate()
+    {
+        let x = 42 + index as i32 * 86;
+        canvas.fill_rect(x, tile_y, tile_width, 44, *color);
+        canvas.stroke_rect(x, tile_y, tile_width, 44, [238, 244, 250]);
+    }
+
+    canvas.draw_line(42, 224, 246, 196, [64, 196, 178]);
+    canvas.draw_line(42, 224, 246, 236, [111, 168, 220]);
+    canvas.draw_line(42, 224, 246, 212, [240, 176, 95]);
+    canvas.draw_text(
+        42,
+        260,
+        b"Pixels | rectangles | clipped lines | text",
+        [192, 205, 220],
+        1,
+    );
     true
 }
