@@ -247,6 +247,43 @@ pub struct PciFunction {
     pub secondary_bus: Option<u8>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AtaIdentify {
+    pub block_count: u64,
+    pub block_size: u32,
+}
+
+/// Read LBA48 capacity and the optional logical sector size from ATA IDENTIFY.
+pub fn parse_ata_identify(data: &[u8; 512]) -> Option<AtaIdentify> {
+    let word = |index: usize| u16::from_le_bytes([data[index * 2], data[index * 2 + 1]]);
+    let command_sets = word(83);
+    if command_sets & 0xc000 != 0x4000 || command_sets & (1 << 10) == 0 {
+        return None;
+    }
+    let block_count = (word(100) as u64)
+        | ((word(101) as u64) << 16)
+        | ((word(102) as u64) << 32)
+        | ((word(103) as u64) << 48);
+    if block_count == 0 {
+        return None;
+    }
+    let sector_info = word(106);
+    let block_size = if sector_info & 0xc000 == 0x4000 && sector_info & (1 << 12) != 0 {
+        let words = (word(117) as u32) | ((word(118) as u32) << 16);
+        let bytes = words.checked_mul(2)?;
+        if bytes < 512 || !bytes.is_multiple_of(512) {
+            return None;
+        }
+        bytes
+    } else {
+        512
+    };
+    Some(AtaIdentify {
+        block_count,
+        block_size,
+    })
+}
+
 /// Build a PCI configuration mechanism #1 address for an aligned register.
 pub fn pci_config_address(bus: u8, device: u8, function: u8, offset: u8) -> Option<u32> {
     if device >= 32 || function >= 8 || offset > 0xfc || offset & 3 != 0 {
@@ -495,8 +532,9 @@ impl Framebuffer {
 #[cfg(test)]
 mod tests {
     use super::{
-        FrameTable, FrameTableError, PciAddress, Ps2MouseDecoder, Set1Decoder, decode_pci_function,
-        parse_efi_memory_descriptor, pci_config_address, pit_divisor_for_frequency,
+        AtaIdentify, FrameTable, FrameTableError, PciAddress, Ps2MouseDecoder, Set1Decoder,
+        decode_pci_function, parse_ata_identify, parse_efi_memory_descriptor, pci_config_address,
+        pit_divisor_for_frequency,
     };
 
     #[test]
@@ -657,6 +695,39 @@ mod tests {
                 overflow: true,
             }
         );
+    }
+
+    #[test]
+    fn ata_identify_parser_reads_lba48_and_4k_sector_geometry() {
+        let mut data = [0u8; 512];
+        let set_word = |data: &mut [u8; 512], index: usize, value: u16| {
+            data[index * 2..index * 2 + 2].copy_from_slice(&value.to_le_bytes());
+        };
+        set_word(&mut data, 83, 0x4400);
+        set_word(&mut data, 100, 0x5678);
+        set_word(&mut data, 101, 0x1234);
+        set_word(&mut data, 106, 0x5000);
+        set_word(&mut data, 117, 2048);
+        assert_eq!(
+            parse_ata_identify(&data),
+            Some(AtaIdentify {
+                block_count: 0x1234_5678,
+                block_size: 4096,
+            })
+        );
+    }
+
+    #[test]
+    fn ata_identify_parser_rejects_missing_lba48_and_bad_sector_sizes() {
+        let mut data = [0u8; 512];
+        assert_eq!(parse_ata_identify(&data), None);
+        data[166] = 0x00;
+        data[167] = 0x44;
+        data[200..202].copy_from_slice(&1u16.to_le_bytes());
+        data[212] = 0x00;
+        data[213] = 0x50;
+        data[234..236].copy_from_slice(&1u16.to_le_bytes());
+        assert_eq!(parse_ata_identify(&data), None);
     }
 
     #[test]

@@ -9,11 +9,12 @@ const CONFIG_DATA: u16 = 0xcfc;
 /// # Safety
 /// The caller must serialize access to ports 0xCF8/0xCFC. This early single-core
 /// boot scan runs before device drivers use PCI configuration space.
-pub unsafe fn enumerate_and_log() -> usize {
+pub unsafe fn enumerate_and_log() -> (usize, Option<vibeos_kernel::PciAddress>) {
     let mut pending = [false; 256];
     let mut visited = [false; 256];
     pending[0] = true;
     let mut count = 0;
+    let mut ahci = None;
 
     for bus_index in 0..256 {
         if !pending[bus_index] || visited[bus_index] {
@@ -72,6 +73,13 @@ pub unsafe fn enumerate_and_log() -> usize {
                     continue;
                 };
                 count += 1;
+                if entry.class_code == 0x01
+                    && entry.subclass == 0x06
+                    && entry.programming_interface == 0x01
+                    && ahci.is_none()
+                {
+                    ahci = Some(entry.address);
+                }
                 logger::info(format_args!(
                     "PCI {:02x}:{:02x}.{} {:04x}:{:04x} class={:02x}:{:02x}:{:02x} rev={:02x} header={:02x}",
                     entry.address.bus,
@@ -93,10 +101,14 @@ pub unsafe fn enumerate_and_log() -> usize {
             }
         }
     }
-    count
+    (count, ahci)
 }
 
-unsafe fn read_config(bus: u8, device: u8, function: u8, offset: u8) -> u32 {
+/// Read one aligned PCI configuration-space dword.
+///
+/// # Safety
+/// The caller must serialize access to ports 0xCF8/0xCFC.
+pub unsafe fn read_config(bus: u8, device: u8, function: u8, offset: u8) -> u32 {
     let Some(address) = vibeos_kernel::pci_config_address(bus, device, function, offset) else {
         return u32::MAX;
     };
@@ -105,6 +117,29 @@ unsafe fn read_config(bus: u8, device: u8, function: u8, offset: u8) -> u32 {
         out_dword(CONFIG_ADDRESS, address);
         in_dword(CONFIG_DATA)
     }
+}
+
+/// Write the low half of an aligned PCI configuration register.
+///
+/// # Safety
+/// The caller must serialize access to ports 0xCF8/0xCFC and provide a valid
+/// writable configuration register. A 16-bit write avoids touching adjacent
+/// write-one-to-clear status bits when enabling PCI command flags.
+pub unsafe fn write_config_u16(bus: u8, device: u8, function: u8, offset: u8, value: u16) -> bool {
+    let Some(address) = vibeos_kernel::pci_config_address(bus, device, function, offset) else {
+        return false;
+    };
+    // SAFETY: caller serializes mechanism #1 access and address was validated above.
+    unsafe {
+        out_dword(CONFIG_ADDRESS, address);
+        core::arch::asm!(
+            "out dx, ax",
+            in("dx") CONFIG_DATA,
+            in("ax") value,
+            options(nomem, nostack, preserves_flags)
+        );
+    }
+    true
 }
 
 unsafe fn out_dword(port: u16, value: u32) {

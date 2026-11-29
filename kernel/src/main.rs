@@ -6,6 +6,7 @@ extern crate alloc;
 use alloc::{boxed::Box, vec::Vec};
 use core::{arch::global_asm, panic::PanicInfo};
 
+mod ahci;
 mod framebuffer;
 mod gdt;
 mod interrupts;
@@ -151,8 +152,53 @@ extern "C" fn kernel_main(info: *const vibeos_kernel::BootInfo) -> ! {
     }
 
     // SAFETY: boot is single-core; no other PCI configuration-space users exist yet.
-    let pci_count = unsafe { pci::enumerate_and_log() };
+    let (pci_count, ahci_controller) = unsafe { pci::enumerate_and_log() };
     logger::info(format_args!("PCI functions enumerated: {pci_count}"));
+    if let Some(controller) = ahci_controller {
+        // SAFETY: this is still the serialized single-core boot path; memory
+        // management and the identity map are initialized before PCI probing.
+        match unsafe { ahci::AhciDisk::initialize(controller) } {
+            Ok(mut disk) => {
+                let geometry = vibeos_kernel::BlockDevice::geometry(&disk);
+                logger::info(format_args!(
+                    "AHCI disk ready: {} blocks x {} bytes",
+                    geometry.block_count(),
+                    geometry.block_size()
+                ));
+                let mut registry = vibeos_kernel::BlockDeviceRegistry::<1>::new();
+                match registry.register(&mut disk) {
+                    Ok(device_id) => {
+                        let mut sector = [0u8; 4096];
+                        let length = geometry.block_size() as usize;
+                        match registry
+                            .get_mut(device_id)
+                            .and_then(|device| device.read_blocks(0, &mut sector[..length]))
+                        {
+                            Ok(()) if sector[510] == 0x55 && sector[511] == 0xaa => {
+                                logger::info(format_args!(
+                                    "AHCI LBA0 read verified: prefix={:02x}{:02x}, boot_signature={:02x}{:02x}",
+                                    sector[0], sector[1], sector[511], sector[510]
+                                ));
+                            }
+                            Ok(()) => logger::error(format_args!(
+                                "AHCI LBA0 unexpected data: prefix={:02x}{:02x}, signature={:02x}{:02x}",
+                                sector[0], sector[1], sector[511], sector[510]
+                            )),
+                            Err(error) => {
+                                logger::error(format_args!("AHCI LBA0 read failed: {error:?}"))
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        logger::error(format_args!("AHCI block registration failed: {error:?}"))
+                    }
+                }
+            }
+            Err(error) => logger::error(format_args!("AHCI initialization failed: {error:?}")),
+        }
+    } else {
+        logger::error(format_args!("PCI AHCI controller not found"));
+    }
 
     // SAFETY: the IDT and PIC are active, the kernel owns the PIT ports, and
     // the IRQ0 callback only updates an atomic counter.
