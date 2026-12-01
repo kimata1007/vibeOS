@@ -7,6 +7,7 @@ mod framebuffer;
 mod gdt;
 mod interrupts;
 mod logger;
+mod physical_memory;
 
 global_asm!(
     ".section .bss.stack,\"aw\",@nobits",
@@ -34,6 +35,37 @@ extern "C" fn kernel_main(info: *const vibeos_kernel::BootInfo) -> ! {
     // SAFETY: GDT/TSS are live, and IDT is installed before interrupts are enabled.
     unsafe { interrupts::initialize() };
     logger::info(format_args!("GDT, TSS, and IDT loaded"));
+
+    if !info.is_null() {
+        // SAFETY: BootInfo and its UEFI memory map remain reserved and mapped.
+        match unsafe { physical_memory::initialize(info) } {
+            Ok(frames) => {
+                logger::info(format_args!("Physical frames available: {frames}"));
+                // SAFETY: this single-core boot path is the only allocator user so far.
+                match unsafe { physical_memory::allocate_frame() } {
+                    Ok(frame) => {
+                        logger::info(format_args!("Allocated physical frame: {frame:#x}"));
+                        // SAFETY: the just-allocated frame has no other users.
+                        if let Err(error) = unsafe { physical_memory::free_frame(frame) } {
+                            logger::error(format_args!("Physical frame release failed: {error:?}"));
+                        }
+                    }
+                    Err(error) => {
+                        logger::error(format_args!("Physical frame allocation failed: {error:?}"))
+                    }
+                }
+                // SAFETY: same single-core boot context; no concurrent allocator access exists.
+                if let Ok(available) = unsafe { physical_memory::free_frame_count() } {
+                    logger::info(format_args!(
+                        "Physical frames after smoke check: {available}"
+                    ));
+                }
+            }
+            Err(error) => logger::error(format_args!(
+                "Physical memory initialization failed: {error:?}"
+            )),
+        }
+    }
 
     // The loader stack and map remain reserved until the kernel no longer needs them.
     if !info.is_null() {
