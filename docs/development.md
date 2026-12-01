@@ -29,8 +29,8 @@ The current baseline is the merged framebuffer handoff (PR #7). There are no ope
 | Order | Feature / proposed PR | Depends on | State |
 | --- | --- | --- | --- |
 | 08 | Kernel logging and panic diagnostics | Current kernel handoff | PR #19 open; CI passed |
-| 09 | GDT and TSS | Kernel entry, logging (PR #19) | In progress; PR #20 |
-| 10 | IDT and CPU exception handlers | GDT/TSS, logging | Planned |
+| 09 | GDT and TSS | Kernel entry, logging (PR #19) | PR #20 open; CI passed |
+| 10 | IDT and CPU exception handlers | GDT/TSS (PR #20), logging | PR #21 open; CI passed |
 | 11 | Parse and reserve UEFI memory map; physical page allocator | BootInfo, exception diagnostics | Planned |
 | 12 | Kernel virtual memory and owned page tables | Physical allocator; preserve loader, kernel, stack, map, framebuffer | Planned |
 | 13 | Kernel heap allocator | Physical and virtual memory | Planned |
@@ -74,4 +74,6 @@ Update the state table and dependency notes as PRs are opened, reviewed, changed
 
 PR #19 validation on the Apple Silicon development host: rustup-managed Rust 1.100.1 passed `cargo fmt --all -- --check`, both target builds via `bash scripts/build.sh`, and Clippy for the kernel and bootloader with `-D warnings`. QEMU 11.1.3 with OVMF, q35/TCG booted the kernel and printed the INFO messages over COM1; QEMU was intentionally stopped after 12 seconds because the kernel remains in its idle halt loop. The panic output path was compiled but not triggered during this boot check. PR #19 CI passed on commit `c9a3468`.
 
-PR #20 validation on the same host: formatting, both target builds, and kernel Clippy passed. QEMU 11.1.3 with OVMF, q35/TCG booted after the GDT and TSS were loaded, then printed the subsequent kernel and framebuffer INFO logs. QEMU was stopped after 12 seconds in the existing idle loop. TSS stack switching is not yet exercised because user mode and interrupt privilege transitions are not implemented. PR #20 CI is pending.
+PR #20 validation on the same host: formatting, both target builds, and kernel Clippy passed. QEMU 11.1.3 with OVMF, q35/TCG booted after the GDT and TSS were loaded, then printed the subsequent kernel and framebuffer INFO logs. QEMU was stopped after 12 seconds in the existing idle loop. TSS stack switching is not yet exercised because user mode and interrupt privilege transitions are not implemented. PR #20 CI passed.
+
+PR #21 adds 32 exception stubs, normalized error-code frames, fatal COM1 diagnostics, and a dedicated IST1 stack for double faults. The normal QEMU boot passed. A temporary, uncommitted `UD2` instruction verified that vector 6 was reported with error code 0 and the faulting RIP, then the temporary instruction was removed. QEMU was stopped after the panic handler reached its expected halt loop. PR #21 CI passed on commit `d1a578c`.

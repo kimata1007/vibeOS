@@ -5,6 +5,7 @@ use core::{arch::global_asm, panic::PanicInfo};
 
 mod framebuffer;
 mod gdt;
+mod interrupts;
 mod logger;
 
 global_asm!(
@@ -30,7 +31,9 @@ global_asm!(
 extern "C" fn kernel_main(info: *const vibeos_kernel::BootInfo) -> ! {
     // SAFETY: this runs once on the boot CPU before interrupts are enabled.
     unsafe { gdt::initialize() };
-    logger::info(format_args!("GDT and TSS loaded"));
+    // SAFETY: GDT/TSS are live, and IDT is installed before interrupts are enabled.
+    unsafe { interrupts::initialize() };
+    logger::info(format_args!("GDT, TSS, and IDT loaded"));
 
     // The loader stack and map remain reserved until the kernel no longer needs them.
     if !info.is_null() {
