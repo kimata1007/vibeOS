@@ -4,6 +4,7 @@
 use core::{arch::global_asm, panic::PanicInfo};
 
 mod framebuffer;
+mod gdt;
 mod logger;
 
 global_asm!(
@@ -11,6 +12,8 @@ global_asm!(
     ".balign 16",
     "stack_bottom:",
     ".skip 65536",
+    ".global kernel_stack_top",
+    "kernel_stack_top:",
     "stack_top:",
     ".section .text._start,\"ax\"",
     ".global _start",
@@ -25,6 +28,10 @@ global_asm!(
 
 #[unsafe(no_mangle)]
 extern "C" fn kernel_main(info: *const vibeos_kernel::BootInfo) -> ! {
+    // SAFETY: this runs once on the boot CPU before interrupts are enabled.
+    unsafe { gdt::initialize() };
+    logger::info(format_args!("GDT and TSS loaded"));
+
     // The loader stack and map remain reserved until the kernel no longer needs them.
     if !info.is_null() {
         logger::info(format_args!("VibeOS kernel entered after ExitBootServices"));
