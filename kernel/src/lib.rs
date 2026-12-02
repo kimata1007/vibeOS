@@ -22,6 +22,125 @@ pub struct Framebuffer {
     pub format: u32,
 }
 
+/// The stable prefix used from a UEFI memory map descriptor (version 1).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct EfiMemoryDescriptor {
+    pub memory_type: u32,
+    pub physical_start: u64,
+    pub number_of_pages: u64,
+}
+
+/// Parse the stable 40-byte prefix of one descriptor using the map's stride.
+pub fn parse_efi_memory_descriptor(
+    memory_map: &[u8],
+    descriptor_size: usize,
+    index: usize,
+) -> Option<EfiMemoryDescriptor> {
+    const MIN_DESCRIPTOR_SIZE: usize = 40;
+    if descriptor_size < MIN_DESCRIPTOR_SIZE {
+        return None;
+    }
+    let start = index.checked_mul(descriptor_size)?;
+    let descriptor = memory_map.get(start..start.checked_add(descriptor_size)?)?;
+    Some(EfiMemoryDescriptor {
+        memory_type: u32::from_le_bytes(descriptor.get(..4)?.try_into().ok()?),
+        physical_start: u64::from_le_bytes(descriptor.get(8..16)?.try_into().ok()?),
+        number_of_pages: u64::from_le_bytes(descriptor.get(24..32)?.try_into().ok()?),
+    })
+}
+
+/// Small testable page-state table. A zero entry is reserved, 1 is free, 2 is allocated.
+pub struct FrameTable<const N: usize> {
+    states: [u8; N],
+    next_hint: usize,
+    free_count: usize,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FrameTableError {
+    OutOfRange,
+    NotAllocated,
+    OverlappingAvailableRange,
+}
+
+impl<const N: usize> FrameTable<N> {
+    pub const fn new() -> Self {
+        Self {
+            states: [0; N],
+            next_hint: 0,
+            free_count: 0,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.states.fill(0);
+        self.next_hint = 0;
+        self.free_count = 0;
+    }
+
+    pub fn mark_available(&mut self, start: usize, count: usize) -> Result<(), FrameTableError> {
+        let end = start
+            .checked_add(count)
+            .ok_or(FrameTableError::OutOfRange)?;
+        if end > N {
+            return Err(FrameTableError::OutOfRange);
+        }
+        if self.states[start..end].iter().any(|state| *state != 0) {
+            return Err(FrameTableError::OverlappingAvailableRange);
+        }
+        self.states[start..end].fill(1);
+        self.free_count += count;
+        Ok(())
+    }
+
+    pub fn allocate(&mut self) -> Option<usize> {
+        if N == 0 || self.free_count == 0 {
+            return None;
+        }
+        for index in self.next_hint..N {
+            if self.states[index] == 1 {
+                self.states[index] = 2;
+                self.next_hint = (index + 1) % N;
+                self.free_count -= 1;
+                return Some(index);
+            }
+        }
+        for index in 0..self.next_hint {
+            if self.states[index] == 1 {
+                self.states[index] = 2;
+                self.next_hint = (index + 1) % N;
+                self.free_count -= 1;
+                return Some(index);
+            }
+        }
+        None
+    }
+
+    pub fn release(&mut self, index: usize) -> Result<(), FrameTableError> {
+        let state = self
+            .states
+            .get_mut(index)
+            .ok_or(FrameTableError::OutOfRange)?;
+        if *state != 2 {
+            return Err(FrameTableError::NotAllocated);
+        }
+        *state = 1;
+        self.next_hint = self.next_hint.min(index);
+        self.free_count += 1;
+        Ok(())
+    }
+
+    pub fn free_count(&self) -> usize {
+        self.free_count
+    }
+}
+
+impl<const N: usize> Default for FrameTable<N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Framebuffer {
     pub const EMPTY: Self = Self {
         base: 0,
@@ -45,5 +164,61 @@ impl Framebuffer {
                 .checked_mul(self.height as usize)
                 .and_then(|n| n.checked_mul(4))
                 .is_some_and(|n| n <= self.size)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FrameTable, FrameTableError, parse_efi_memory_descriptor};
+
+    #[test]
+    fn parses_descriptor_fields_with_extended_stride() {
+        let mut map = [0u8; 48];
+        map[0..4].copy_from_slice(&7u32.to_le_bytes());
+        map[8..16].copy_from_slice(&0x1234_5000u64.to_le_bytes());
+        map[24..32].copy_from_slice(&16u64.to_le_bytes());
+        let descriptor = parse_efi_memory_descriptor(&map, 48, 0).unwrap();
+        assert_eq!(descriptor.memory_type, 7);
+        assert_eq!(descriptor.physical_start, 0x1234_5000);
+        assert_eq!(descriptor.number_of_pages, 16);
+    }
+
+    #[test]
+    fn rejects_short_or_out_of_bounds_descriptors() {
+        assert!(parse_efi_memory_descriptor(&[0; 39], 39, 0).is_none());
+        assert!(parse_efi_memory_descriptor(&[0; 40], 40, 1).is_none());
+        assert!(parse_efi_memory_descriptor(&[0; 80], usize::MAX, 2).is_none());
+    }
+
+    #[test]
+    fn frame_table_allocates_and_releases_without_touching_reserved_frames() {
+        let mut frames = FrameTable::<8>::new();
+        frames.mark_available(2, 3).unwrap();
+        assert_eq!(frames.free_count(), 3);
+        assert_eq!(frames.allocate(), Some(2));
+        assert_eq!(frames.allocate(), Some(3));
+        assert_eq!(frames.release(3), Ok(()));
+        assert_eq!(frames.release(3), Err(FrameTableError::NotAllocated));
+        assert_eq!(frames.release(0), Err(FrameTableError::NotAllocated));
+        assert_eq!(frames.free_count(), 2);
+        assert_eq!(frames.allocate(), Some(3));
+    }
+
+    #[test]
+    fn rejects_overlapping_and_out_of_range_frame_ranges() {
+        let mut frames = FrameTable::<8>::new();
+        frames.mark_available(1, 2).unwrap();
+        assert_eq!(
+            frames.mark_available(2, 2),
+            Err(FrameTableError::OverlappingAvailableRange)
+        );
+        assert_eq!(
+            frames.mark_available(7, 2),
+            Err(FrameTableError::OutOfRange)
+        );
+        assert_eq!(
+            frames.mark_available(usize::MAX, 2),
+            Err(FrameTableError::OutOfRange)
+        );
     }
 }
