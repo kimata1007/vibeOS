@@ -8,6 +8,7 @@ mod gdt;
 mod interrupts;
 mod logger;
 mod physical_memory;
+mod virtual_memory;
 
 global_asm!(
     ".section .bss.stack,\"aw\",@nobits",
@@ -59,6 +60,19 @@ extern "C" fn kernel_main(info: *const vibeos_kernel::BootInfo) -> ! {
                     logger::info(format_args!(
                         "Physical frames after smoke check: {available}"
                     ));
+                }
+                // SAFETY: the conventional-memory allocator is ready and still single-core.
+                match unsafe { virtual_memory::initialize(info) } {
+                    Ok(()) => {
+                        logger::info(format_args!("Identity-mapped first 4 GiB"));
+                        // SAFETY: VM initialization completed and CR3 is stable during boot.
+                        if let Ok(root) = unsafe { virtual_memory::current_root() } {
+                            logger::info(format_args!("Active PML4 at {root:#x}"));
+                        }
+                    }
+                    Err(error) => logger::error(format_args!(
+                        "Virtual memory initialization failed: {error:?}"
+                    )),
                 }
             }
             Err(error) => logger::error(format_args!(

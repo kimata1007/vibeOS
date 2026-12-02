@@ -31,8 +31,8 @@ The current baseline is the merged framebuffer handoff (PR #7). There are no ope
 | 08 | Kernel logging and panic diagnostics | Current kernel handoff | PR #19 open; CI passed |
 | 09 | GDT and TSS | Kernel entry, logging (PR #19) | PR #20 open; CI passed |
 | 10 | IDT and CPU exception handlers | GDT/TSS (PR #20), logging | PR #21 open; CI passed |
-| 11 | Parse and reserve UEFI memory map; physical page allocator | BootInfo, exception diagnostics (PR #21) | In progress; PR #22 |
-| 12 | Kernel virtual memory and owned page tables | Physical allocator; preserve loader, kernel, stack, map, framebuffer | Planned |
+| 11 | Parse and reserve UEFI memory map; physical page allocator | BootInfo, exception diagnostics (PR #21) | PR #22 open; CI passed |
+| 12 | Kernel virtual memory and owned page tables | Physical allocator (PR #22); preserve live boot ranges | PR #23 open; CI passed |
 | 13 | Kernel heap allocator | Physical and virtual memory | Planned |
 | 14 | Interrupt controller and IRQ dispatch | IDT, GDT/TSS | Planned |
 | 15 | Timer and clock ticks | IRQ dispatch | Planned |
@@ -79,3 +79,5 @@ PR #20 validation on the same host: formatting, both target builds, and kernel C
 PR #21 adds 32 exception stubs, normalized error-code frames, fatal COM1 diagnostics, and a dedicated IST1 stack for double faults. The normal QEMU boot passed. A temporary, uncommitted `UD2` instruction verified that vector 6 was reported with error code 0 and the faulting RIP, then the temporary instruction was removed. QEMU was stopped after the panic handler reached its expected halt loop. PR #21 CI passed on commit `d1a578c`.
 
 PR #22 introduces a bounded early frame allocator for UEFI conventional memory below 4 GiB. Loader, kernel, framebuffer, all non-conventional ranges, and the first MiB stay reserved. Its 1 MiB frame-state table can be host-tested independently. Current identity mapping and single-core serialization are explicit constraints until virtual memory and interrupt-safe locking are implemented. On QEMU 256 MiB, 52,395 frames were available; the boot smoke check allocated frame 0x100000 and released it, restoring the same free count.
+
+PR #23 replaces firmware page tables with a kernel-owned PML4, PDPT, and four page directories. It maps the low 4 GiB with 2 MiB writable identity pages and reserves six frames for those tables. The QEMU boot reached the framebuffer render after CR3 changed and logged the active PML4 at 0x100000. CI passed on commit `516f3cf`. This is an early mapping, not isolation: memory is writable/executable and only addresses below 4 GiB are covered.
