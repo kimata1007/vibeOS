@@ -48,7 +48,7 @@ The current baseline is the merged framebuffer handoff (PR #7). There are no ope
 | 20d | FAT16 directory creation and dot entries | FAT16 file writes (PR #38) | PR #39 open; CI passed |
 | 20e | FAT16 regular-file deletion and cluster reclamation | FAT16 directory creation (PR #39) | PR #40 open; CI passed |
 | 20f | FAT16 same-directory regular-file rename | FAT16 directory entry lookup (PR #39) | PR #41 open; CI passed |
-| 20g | FAT16 subdirectory cluster-chain growth | FAT16 directory creation and block writes | In progress; PR #42 |
+| 20g | FAT16 subdirectory cluster-chain growth | FAT16 directory creation and block writes | PR #42 open; CI passed |
 | 21 | ELF user image loading and initial user-mode entry | GDT/TSS, paging, filesystem | Planned |
 | 22 | Task state and context switching | GDT/TSS, IDT, kernel stacks | Planned |
 | 23 | Timer-driven scheduler | Tasks, timer, interrupt-safe switching | Planned |
@@ -128,4 +128,4 @@ PR #40 adds regular-file deletion by 8.3 path. It validates the full bounded clu
 
 PR #41 renames regular files in place within the same directory by replacing the 11-byte 8.3 name field in the existing directory entry. This keeps the cluster chain and file contents unchanged and requires one sector write. It rejects directories, collisions, and cross-directory moves. Host tests cover same-name no-op, content preservation, collision rejection, and unsupported moves. All 39 host tests, both target builds, and both Clippy checks passed. QEMU OVMF/q35/TCG boot regression mounted FAT16 and read the 113,664-byte EFI loader; no volume writes were issued. GitHub Actions run #55 passed on commit `6a7fc14`.
 
-PR #42 extends a full subdirectory by allocating and zeroing a free cluster, marking it as end-of-chain in every FAT copy, and linking the prior tail to it. The fixed-size FAT16 root directory remains unchanged. Host coverage fills a directory cluster, adds an overflow entry, and reads it through the extended chain. CI is pending until the PR is opened.
+PR #42 extends a full subdirectory by allocating and zeroing a free cluster, marking it as end-of-chain in every FAT copy, and linking the prior tail to it. The fixed-size FAT16 root directory remains unchanged. Host coverage fills a directory cluster, adds an overflow entry, and reads it through the extended chain. GitHub Actions run #56 passed on implementation commit `f07ad4b`.
