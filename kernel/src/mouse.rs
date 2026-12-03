@@ -69,7 +69,8 @@ pub fn pop_packet() -> Option<vibeos_kernel::MousePacket> {
         QUEUE_TAIL.store((tail + 1) % QUEUE_CAPACITY, Ordering::Release);
 
         let decoder = core::ptr::addr_of_mut!(DECODER);
-        // SAFETY: the kernel's main loop is the only packet decoder consumer.
+        // SAFETY: syscall dispatch and the kernel idle loop are serialized consumers on one CPU;
+        // the IRQ handler only appends bytes and never accesses the decoder.
         if let Some(packet) = unsafe { (&mut *decoder).feed(byte) } {
             return Some(packet);
         }

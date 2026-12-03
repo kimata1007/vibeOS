@@ -133,6 +133,37 @@ impl<'a> Canvas<'a> {
         }
     }
 
+    /// Draw a small clipped black-and-white pointer whose tip is at `(x, y)`.
+    pub fn draw_pointer_cursor(&mut self, x: i32, y: i32) {
+        const CURSOR: [&[u8]; 15] = [
+            b"#          ",
+            b"##         ",
+            b"#o#        ",
+            b"#oo#       ",
+            b"#ooo#      ",
+            b"#oooo#     ",
+            b"#ooooo#    ",
+            b"#oooooo#   ",
+            b"#ooooooo#  ",
+            b"#oooooooo# ",
+            b"#ooooo##   ",
+            b"#oo#o##    ",
+            b"#o# #o#    ",
+            b"##   ##    ",
+            b"#     #    ",
+        ];
+        for (row, pixels) in CURSOR.iter().enumerate() {
+            for (column, pixel) in pixels.iter().enumerate() {
+                let color = match pixel {
+                    b'#' => [0, 0, 0],
+                    b'o' => [255, 255, 255],
+                    _ => continue,
+                };
+                self.put_pixel_i64(x as i64 + column as i64, y as i64 + row as i64, color);
+            }
+        }
+    }
+
     fn fill_rect_i64(&mut self, x: i64, y: i64, width: i64, height: i64, color: [u8; 3]) {
         if width <= 0 || height <= 0 {
             return;
@@ -291,5 +322,19 @@ mod tests {
         canvas.draw_text(-4, 0, b"A?", [255, 255, 255], 1);
         drop(canvas);
         assert!(pixels.iter().any(|pixel| *pixel != 0));
+    }
+
+    #[test]
+    fn draws_clipped_pointer_cursor_without_touching_stride_padding() {
+        let mut pixels = [0x0012_3456; 17 * 16];
+        let mut canvas = Canvas::new(&mut pixels, 16, 16, 17, PixelFormat::Rgb).unwrap();
+        canvas.draw_pointer_cursor(-1, -1);
+        canvas.draw_pointer_cursor(15, 15);
+        drop(canvas);
+
+        assert_eq!(pixels[0], 0x0000_0000);
+        assert_eq!(pixels[17], 0x00ff_ffff);
+        assert_eq!(pixels[16], 0x0012_3456);
+        assert_eq!(pixels[15 * 17 + 15], 0);
     }
 }

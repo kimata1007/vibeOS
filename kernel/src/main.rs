@@ -5,6 +5,7 @@ extern crate alloc;
 
 use alloc::{boxed::Box, vec::Vec};
 use core::{arch::global_asm, panic::PanicInfo};
+use vibeos_kernel::input::InputEvent;
 
 mod ahci;
 mod framebuffer;
@@ -259,11 +260,25 @@ extern "C" fn kernel_main(info: *const vibeos_kernel::BootInfo) -> ! {
     }
 
     // The loader stack and map remain reserved until the kernel no longer needs them.
-    if !info.is_null() {
+    let framebuffer = if !info.is_null() {
         logger::info(format_args!("VibeOS kernel entered after ExitBootServices"));
-        let fb = unsafe { (*info).framebuffer };
-        if unsafe { framebuffer::render(fb) } {
-            logger::info(format_args!("Framebuffer rendered"));
+        Some(unsafe { (*info).framebuffer })
+    } else {
+        None
+    };
+    let mut cursor_x = 0i32;
+    let mut cursor_y = 0i32;
+    if let Some(fb) = framebuffer {
+        let max_x = fb.width.saturating_sub(1).min(i32::MAX as u32);
+        let max_y = fb.height.saturating_sub(1).min(i32::MAX as u32);
+        cursor_x = (fb.width / 2).min(max_x) as i32;
+        cursor_y = (fb.height / 2).min(max_y) as i32;
+        // SAFETY: BootInfo still owns the identity-mapped framebuffer and the kernel is its only writer.
+        if unsafe { framebuffer::render_with_pointer_cursor(fb, cursor_x, cursor_y) } {
+            logger::info(format_args!(
+                "Framebuffer rendered; pointer cursor at x={}, y={}",
+                cursor_x, cursor_y
+            ));
         } else {
             logger::error(format_args!("Framebuffer unavailable"));
         }
@@ -271,14 +286,36 @@ extern "C" fn kernel_main(info: *const vibeos_kernel::BootInfo) -> ! {
         logger::error(format_args!("BootInfo pointer is null"));
     }
     loop {
-        if let Some(scancode) = keyboard::pop_scancode() {
-            logger::info(format_args!("PS/2 keyboard scancode: {scancode:#04x}"));
-        }
-        if let Some(packet) = mouse::pop_packet() {
-            logger::info(format_args!(
-                "PS/2 mouse packet: dx={} dy={} buttons={:#05b} overflow={}",
-                packet.delta_x, packet.delta_y, packet.buttons, packet.overflow
-            ));
+        if let Some(event) = input_events::pop_event() {
+            match event {
+                InputEvent::Key(key) => logger::info(format_args!(
+                    "Keyboard event: code={:#04x} pressed={} extended={} ascii={:?}",
+                    key.code, key.pressed, key.extended, key.ascii
+                )),
+                InputEvent::Mouse(packet) => {
+                    if let Some(fb) = framebuffer {
+                        let max_x = fb.width.saturating_sub(1).min(i32::MAX as u32) as i64;
+                        let max_y = fb.height.saturating_sub(1).min(i32::MAX as u32) as i64;
+                        cursor_x = (i64::from(cursor_x) + i64::from(packet.delta_x)).clamp(0, max_x)
+                            as i32;
+                        cursor_y = (i64::from(cursor_y) - i64::from(packet.delta_y)).clamp(0, max_y)
+                            as i32;
+                        // SAFETY: the boot framebuffer remains mapped and exclusively kernel-owned.
+                        if unsafe {
+                            framebuffer::render_with_pointer_cursor(fb, cursor_x, cursor_y)
+                        } {
+                            logger::info(format_args!(
+                                "Mouse cursor moved to x={}, y={}",
+                                cursor_x, cursor_y
+                            ));
+                        }
+                    }
+                    logger::info(format_args!(
+                        "PS/2 mouse packet: dx={} dy={} buttons={:#05b} overflow={}",
+                        packet.delta_x, packet.delta_y, packet.buttons, packet.overflow
+                    ));
+                }
+            }
         }
         unsafe { core::arch::asm!("hlt", options(nomem, nostack)) };
     }
