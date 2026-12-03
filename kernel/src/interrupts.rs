@@ -136,6 +136,33 @@ pub(crate) struct UserSyscallFrame {
     pub(crate) ss: u64,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct UserInterruptFrame {
+    pub(crate) rax: u64,
+    pub(crate) rbx: u64,
+    pub(crate) rcx: u64,
+    pub(crate) rdx: u64,
+    pub(crate) rbp: u64,
+    pub(crate) rsi: u64,
+    pub(crate) rdi: u64,
+    pub(crate) r8: u64,
+    pub(crate) r9: u64,
+    pub(crate) r10: u64,
+    pub(crate) r11: u64,
+    pub(crate) r12: u64,
+    pub(crate) r13: u64,
+    pub(crate) r14: u64,
+    pub(crate) r15: u64,
+    pub(crate) vector: u64,
+    pub(crate) error_code: u64,
+    pub(crate) rip: u64,
+    pub(crate) cs: u64,
+    pub(crate) rflags: u64,
+    pub(crate) rsp: u64,
+    pub(crate) ss: u64,
+}
+
 unsafe extern "C" {
     static vibeos_exception_stub_table: [usize; EXCEPTION_COUNT];
     static vibeos_irq_stub_table: [usize; IRQ_COUNT];
@@ -234,7 +261,7 @@ global_asm!(
     "mov [rip + vibeos_user_resume_rsp], rsp",
     "push {user_data_selector}",
     "push rsi",
-    "push 0x2",
+    "push 0x202",
     "push {user_code_selector}",
     "push rdi",
     "xor eax, eax",
@@ -488,7 +515,7 @@ pub(crate) fn initial_user_syscall_frame(entry: u64, stack: u64) -> UserSyscallF
         _r15: 0,
         rip: entry,
         cs: USER_CODE_SELECTOR,
-        rflags: 0x2,
+        rflags: 0x202,
         rsp: stack,
         ss: USER_DATA_SELECTOR,
     }
@@ -680,6 +707,14 @@ extern "C" fn vibeos_irq_dispatcher(frame: *const ExceptionFrame) {
     // SAFETY: irq was range-checked and registration is immutable while interrupts run.
     if let Some(handler) = unsafe { ptr::read(post_handlers.add(irq)) } {
         handler();
+    }
+    // Ring-3 IRQ frames include the user RSP and SS after RFLAGS. The user
+    // process scheduler copies the complete frame before IRETQ returns to user.
+    // SAFETY: a privilege transition from ring 3 guarantees the longer hardware frame.
+    if irq == 0 && unsafe { (*frame)._cs & 3 == 3 } {
+        // SAFETY: ring-3 interrupt frames match UserInterruptFrame, including RSP/SS.
+        let user_frame = unsafe { &mut *(frame as *mut UserInterruptFrame) };
+        let _ = user_loader::preempt_user_process(user_frame);
     }
 }
 

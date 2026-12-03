@@ -1,6 +1,9 @@
 //! One-shot ELF loader and process lifecycle smoke path.
 use alloc::vec::Vec;
-use core::ptr;
+use core::{
+    ptr,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 
 use vibeos_kernel::{
     process::{ProcessError, ProcessId, ProcessTable},
@@ -20,6 +23,7 @@ static mut PROCESS_TABLE: ProcessTable<PROCESS_CAPACITY> = ProcessTable::new();
 static mut CURRENT_PROCESS_ID: Option<ProcessId> = None;
 static mut ACTIVE_USER_PROCESSES: *mut UserProcess = ptr::null_mut();
 static mut ACTIVE_USER_PROCESS_COUNT: usize = 0;
+static USER_TIMER_PREEMPTIONS: AtomicUsize = AtomicUsize::new(0);
 
 struct UserProcess {
     id: Option<ProcessId>,
@@ -48,6 +52,7 @@ pub fn run_user_elf(file: &[u8]) -> bool {
     let Ok(image) = parse_user_elf(file) else {
         return false;
     };
+    let preemptions_before = user_timer_preemption_count();
     let mut processes = Vec::with_capacity(USER_PROCESS_COUNT);
     for _ in 0..USER_PROCESS_COUNT {
         let Some(process) = prepare_user_process(file, &image) else {
@@ -125,6 +130,9 @@ pub fn run_user_elf(file: &[u8]) -> bool {
         ));
         all_succeeded &= status == Some(0);
     }
+    let preemptions = user_timer_preemption_count() - preemptions_before;
+    logger::info(format_args!("User timer preemptions: {preemptions}"));
+    all_succeeded &= preemptions != 0;
     all_succeeded && cleanup_processes(&mut processes)
 }
 
@@ -231,6 +239,30 @@ pub(crate) fn yield_user_process(frame: &mut interrupts::UserSyscallFrame) -> bo
     switch_to_process(next, frame)
 }
 
+pub(crate) fn preempt_user_process(frame: &mut interrupts::UserInterruptFrame) -> bool {
+    let Some(current) = (unsafe { ptr::addr_of!(CURRENT_PROCESS_ID).read() }) else {
+        return false;
+    };
+    let Some(process) = active_process_mut(current) else {
+        return false;
+    };
+    process.context = Some(syscall_context_from_interrupt(frame));
+    // SAFETY: IRQ dispatcher calls this after EOI with interrupts disabled.
+    let Ok(next) = unsafe { &mut *ptr::addr_of_mut!(PROCESS_TABLE) }.yield_current() else {
+        return false;
+    };
+    if switch_to_interrupt_process(next, frame) {
+        USER_TIMER_PREEMPTIONS.fetch_add(1, Ordering::Relaxed);
+        true
+    } else {
+        false
+    }
+}
+
+pub fn user_timer_preemption_count() -> usize {
+    USER_TIMER_PREEMPTIONS.load(Ordering::Relaxed)
+}
+
 pub(crate) fn exit_or_schedule_user_process(
     status: i32,
     frame: &mut interrupts::UserSyscallFrame,
@@ -278,6 +310,79 @@ fn switch_to_process(id: ProcessId, frame: &mut interrupts::UserSyscallFrame) ->
         id.get()
     ));
     true
+}
+
+fn switch_to_interrupt_process(id: ProcessId, frame: &mut interrupts::UserInterruptFrame) -> bool {
+    let Some(process) = active_process_mut(id) else {
+        return false;
+    };
+    let Some(context) = process.context.take() else {
+        return false;
+    };
+    let root = process_root(process);
+    // SAFETY: every process root retains supervisor mappings for the IRQ stack and handlers.
+    if unsafe { virtual_memory::activate_root(root) }.is_err() {
+        return false;
+    }
+    write_interrupt_frame(context, frame);
+    // SAFETY: IRQ dispatch is the only writer while the CPU is returning to user mode.
+    unsafe { ptr::addr_of_mut!(CURRENT_PROCESS_ID).write(Some(id)) };
+    true
+}
+
+fn syscall_context_from_interrupt(
+    frame: &interrupts::UserInterruptFrame,
+) -> interrupts::UserSyscallFrame {
+    interrupts::UserSyscallFrame {
+        rax: frame.rax,
+        rbx: frame.rbx,
+        rcx: frame.rcx,
+        rdx: frame.rdx,
+        rbp: frame.rbp,
+        rsi: frame.rsi,
+        rdi: frame.rdi,
+        _r8: frame.r8,
+        _r9: frame.r9,
+        _r10: frame.r10,
+        _r11: frame.r11,
+        _r12: frame.r12,
+        _r13: frame.r13,
+        _r14: frame.r14,
+        _r15: frame.r15,
+        rip: frame.rip,
+        cs: frame.cs,
+        rflags: frame.rflags,
+        rsp: frame.rsp,
+        ss: frame.ss,
+    }
+}
+
+fn write_interrupt_frame(
+    context: interrupts::UserSyscallFrame,
+    frame: &mut interrupts::UserInterruptFrame,
+) {
+    frame.rax = context.rax;
+    frame.rbx = context.rbx;
+    frame.rcx = context.rcx;
+    frame.rdx = context.rdx;
+    frame.rbp = context.rbp;
+    frame.rsi = context.rsi;
+    frame.rdi = context.rdi;
+    frame.r8 = context._r8;
+    frame.r9 = context._r9;
+    frame.r10 = context._r10;
+    frame.r11 = context._r11;
+    frame.r12 = context._r12;
+    frame.r13 = context._r13;
+    frame.r14 = context._r14;
+    frame.r15 = context._r15;
+    frame.vector = 0;
+    frame.error_code = 0;
+    frame.rip = context.rip;
+    frame.cs = context.cs;
+    frame.rflags = context.rflags;
+    frame.rsp = context.rsp;
+    frame.ss = context.ss;
 }
 
 fn active_process_mut(id: ProcessId) -> Option<&'static mut UserProcess> {
@@ -349,7 +454,14 @@ fn synthetic_exit_elf() -> Vec<u8> {
     const ELF_HEADER_SIZE: usize = 64;
     const PROGRAM_HEADER_SIZE: usize = 56;
     const CODE_OFFSET: usize = 4096;
-    const EXIT_CODE: [u8; 9] = [0xb8, 0, 0, 0, 0, 0xcd, 0x80, 0x0f, 0x0b];
+    const EXIT_CODE: [u8; 20] = [
+        0xb9, 0x80, 0x96, 0x98, 0x00, // mov ecx, 10_000_000
+        0xf3, 0x90, // pause
+        0xff, 0xc9, // dec ecx
+        0x75, 0xfa, // jnz back to pause
+        0xb8, 0x00, 0x00, 0x00, 0x00, // mov eax, SYS_EXIT
+        0xcd, 0x80, 0x0f, 0x0b,
+    ];
     let mut bytes = alloc::vec![0; CODE_OFFSET + EXIT_CODE.len()];
     bytes[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
     put16(&mut bytes, 16, 2); // ET_EXEC
