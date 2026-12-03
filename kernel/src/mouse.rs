@@ -33,6 +33,7 @@ pub unsafe fn initialize() -> Result<(), MouseError> {
         flush_output();
         controller_command(0x20)?; // Read controller configuration byte.
         let mut config = read_data()?;
+        let keyboard_irq_enabled = config & 0x01;
         config &= !(0x01 | 0x02); // Keep both IRQ sources masked during setup.
         config |= 0x20; // Disable auxiliary clock.
         write_config(config)?;
@@ -43,7 +44,8 @@ pub unsafe fn initialize() -> Result<(), MouseError> {
         mouse_command(0xf6)?; // Set defaults (three-byte, 1:1 tracking).
         mouse_command(0xf4)?; // Enable data reporting.
 
-        config |= 0x02; // Deliver auxiliary-port bytes through IRQ12.
+        // Preserve IRQ1 configured by the keyboard driver while enabling IRQ12.
+        config |= 0x02 | keyboard_irq_enabled;
         write_config(config)?;
     }
 

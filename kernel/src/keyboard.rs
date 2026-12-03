@@ -90,6 +90,12 @@ pub fn dropped_scancodes() -> usize {
     QUEUE_DROPPED.load(Ordering::Relaxed)
 }
 
+pub fn pending_scancodes() -> usize {
+    let head = QUEUE_HEAD.load(Ordering::Acquire);
+    let tail = QUEUE_TAIL.load(Ordering::Acquire);
+    (head + QUEUE_CAPACITY - tail) % QUEUE_CAPACITY
+}
+
 extern "C" fn keyboard_irq_handler() {
     // SAFETY: IRQ1 signals a byte in the i8042 output buffer; this reads it once.
     let status = unsafe { in_port(STATUS_COMMAND_PORT) };

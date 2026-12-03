@@ -197,7 +197,8 @@ extern "C" fn kernel_main(info: *const vibeos_kernel::BootInfo) -> ! {
                 ));
             }
             logger::info(format_args!(
-                "Keyboard input queue ready: dropped={}",
+                "Keyboard input queue ready: pending={}, dropped={}",
+                keyboard::pending_scancodes(),
                 keyboard::dropped_scancodes()
             ));
             logger::info(format_args!(
