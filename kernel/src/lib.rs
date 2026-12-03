@@ -442,7 +442,7 @@ pub fn parse_fat16_bpb(
     })
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct FatDirectoryEntry {
     pub short_name: [u8; 11],
     pub attributes: u8,
@@ -524,6 +524,83 @@ impl<'a> Fat16<'a> {
 
     pub const fn volume(&self) -> Fat16Volume {
         self.volume
+    }
+
+    /// Copy the short-name entries in a root or nested directory into a bounded caller buffer.
+    ///
+    /// The path names the directory itself; an empty path lists the FAT16 root. Deleted,
+    /// volume-label, long-name, and `.`/`..` entries are omitted. Returns `BufferTooSmall`
+    /// instead of silently truncating when the destination cannot hold the full listing.
+    pub fn list_directory(
+        &mut self,
+        path: &[[u8; 11]],
+        output: &mut [FatDirectoryEntry],
+    ) -> Result<usize, Fat16Error> {
+        if path.iter().any(|name| !valid_short_name(name)) {
+            return Err(Fat16Error::InvalidPath);
+        }
+        let mut directory = FatDirectory::Root;
+        for name in path {
+            let entry = self
+                .find_entry(&directory, name)?
+                .ok_or(Fat16Error::NotFound)?;
+            if entry.attributes & 0x10 == 0 {
+                return Err(Fat16Error::NotDirectory);
+            }
+            directory = FatDirectory::Cluster(entry.first_cluster);
+        }
+
+        let mut count = 0;
+        let mut sector = [0u8; 512];
+        match directory {
+            FatDirectory::Root => {
+                for index in 0..self.volume.root_directory_sectors {
+                    let lba = self.volume.root_directory_lba() + index as u64;
+                    self.device
+                        .read_blocks(lba, &mut sector)
+                        .map_err(Fat16Error::Device)?;
+                    if append_directory_entries(&sector, output, &mut count)? {
+                        return Ok(count);
+                    }
+                }
+                Ok(count)
+            }
+            FatDirectory::Cluster(mut current) => {
+                let mut slow = Some(current);
+                let mut fast = Some(current);
+                for _ in 0..self.volume.cluster_count {
+                    let base = self.cluster_lba(current)?;
+                    for sector_index in 0..self.volume.sectors_per_cluster {
+                        self.device
+                            .read_blocks(base + sector_index as u64, &mut sector)
+                            .map_err(Fat16Error::Device)?;
+                        if append_directory_entries(&sector, output, &mut count)? {
+                            return Ok(count);
+                        }
+                    }
+                    let Some(next) = self.next_cluster(current)? else {
+                        return Ok(count);
+                    };
+                    current = next;
+                    slow = match slow {
+                        Some(cluster) => self.next_cluster(cluster)?,
+                        None => None,
+                    };
+                    fast = match fast {
+                        Some(cluster) => self.next_cluster(cluster)?,
+                        None => None,
+                    };
+                    fast = match fast {
+                        Some(cluster) => self.next_cluster(cluster)?,
+                        None => None,
+                    };
+                    if slow.is_some() && slow == fast {
+                        return Err(Fat16Error::InvalidClusterChain);
+                    }
+                }
+                Err(Fat16Error::InvalidClusterChain)
+            }
+        }
     }
 
     /// Read a file addressed by an array of uppercase 8.3 names, e.g.
@@ -1357,6 +1434,29 @@ fn find_short_name(sector: &[u8; 512], name: &[u8; 11]) -> Option<Option<FatDire
     None
 }
 
+fn append_directory_entries(
+    sector: &[u8; 512],
+    output: &mut [FatDirectoryEntry],
+    count: &mut usize,
+) -> Result<bool, Fat16Error> {
+    for raw in sector.as_chunks::<32>().0 {
+        if raw[0] == 0 {
+            return Ok(true);
+        }
+        if is_dot_directory_entry(raw) {
+            continue;
+        }
+        if let Some(entry) = parse_fat_directory_entry(raw) {
+            if *count == output.len() {
+                return Err(Fat16Error::BufferTooSmall);
+            }
+            output[*count] = entry;
+            *count += 1;
+        }
+    }
+    Ok(false)
+}
+
 fn find_entry_in_sector(
     sector: &[u8; 512],
     lba: u64,
@@ -1671,8 +1771,8 @@ impl Framebuffer {
 mod tests {
     use super::{
         AtaIdentify, BlockDevice, BlockError, BlockGeometry, Fat16, Fat16Error, Fat16Volume,
-        FrameTable, FrameTableError, MbrPartition, PciAddress, Ps2MouseDecoder, Set1Decoder,
-        decode_pci_function, parse_ata_identify, parse_efi_memory_descriptor,
+        FatDirectoryEntry, FrameTable, FrameTableError, MbrPartition, PciAddress, Ps2MouseDecoder,
+        Set1Decoder, decode_pci_function, parse_ata_identify, parse_efi_memory_descriptor,
         parse_fat_directory_entry, parse_fat16_bpb, parse_mbr_partition, pci_config_address,
         pit_divisor_for_frequency,
     };
@@ -1795,6 +1895,67 @@ mod tests {
         assert_eq!(filesystem.read_file(&path, &mut contents), Ok(600));
         assert!(contents[..512].iter().all(|byte| *byte == b'A'));
         assert!(contents[512..].iter().all(|byte| *byte == b'B'));
+    }
+
+    #[test]
+    fn fat16_lists_root_and_nested_directory_entries_with_explicit_bounds() {
+        let mut disk = SparseDisk::make_fat16();
+        let mut filesystem = Fat16::mount(&mut disk).unwrap();
+        let mut entries = [FatDirectoryEntry::default(); 4];
+
+        assert_eq!(filesystem.list_directory(&[], &mut entries), Ok(1));
+        assert_eq!(entries[0].short_name, *b"DIR        ");
+        assert_eq!(entries[0].attributes & 0x10, 0x10);
+
+        assert_eq!(
+            filesystem.list_directory(&[*b"DIR        "], &mut entries),
+            Ok(1)
+        );
+        assert_eq!(entries[0].short_name, *b"TEST    TXT");
+        assert_eq!(entries[0].file_size, 600);
+        assert_eq!(
+            filesystem.list_directory(&[*b"DIR        "], &mut []),
+            Err(Fat16Error::BufferTooSmall)
+        );
+        assert_eq!(
+            filesystem.list_directory(&[*b"DIR        ", *b"TEST    TXT"], &mut entries),
+            Err(Fat16Error::NotDirectory)
+        );
+        assert_eq!(
+            filesystem.list_directory(&[*b"BAD/NAME   "], &mut entries),
+            Err(Fat16Error::InvalidPath)
+        );
+        let empty = [*b"EMPTY      "];
+        assert_eq!(filesystem.create_directory(&empty), Ok(()));
+        assert_eq!(filesystem.list_directory(&empty, &mut []), Ok(0));
+    }
+
+    #[test]
+    fn fat16_directory_listing_rejects_a_cyclic_cluster_chain() {
+        let mut disk = SparseDisk::make_fat16();
+        let fat = &mut disk
+            .sectors
+            .iter_mut()
+            .find(|(lba, _)| *lba == 2)
+            .unwrap()
+            .1;
+        fat[8..10].copy_from_slice(&4u16.to_le_bytes());
+        let directory = &mut disk
+            .sectors
+            .iter_mut()
+            .find(|(lba, _)| *lba == 21)
+            .unwrap()
+            .1;
+        for entry in directory[32..].chunks_exact_mut(32) {
+            entry[0] = 0xe5;
+        }
+
+        let mut filesystem = Fat16::mount(&mut disk).unwrap();
+        let mut entries = [FatDirectoryEntry::default(); 4];
+        assert_eq!(
+            filesystem.list_directory(&[*b"DIR        "], &mut entries),
+            Err(Fat16Error::InvalidClusterChain)
+        );
     }
 
     #[test]
