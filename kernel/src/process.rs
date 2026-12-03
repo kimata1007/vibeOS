@@ -22,6 +22,8 @@ pub enum ProcessError {
     InvalidProcess,
     InvalidParent,
     InvalidState,
+    NoRunningProcess,
+    NoRunnableProcess,
     IdExhausted,
 }
 
@@ -36,6 +38,8 @@ struct ProcessRecord {
 /// Bounded process table. Exited records remain until the parent collects them.
 pub struct ProcessTable<const N: usize> {
     records: [Option<ProcessRecord>; N],
+    current: Option<ProcessId>,
+    next_hint: usize,
     next_id: u64,
 }
 
@@ -43,6 +47,8 @@ impl<const N: usize> ProcessTable<N> {
     pub const fn new() -> Self {
         Self {
             records: [None; N],
+            current: None,
+            next_hint: 0,
             next_id: 1,
         }
     }
@@ -74,11 +80,22 @@ impl<const N: usize> ProcessTable<N> {
     }
 
     pub fn mark_running(&mut self, id: ProcessId) -> Result<(), ProcessError> {
+        if self.current.is_some() {
+            return Err(ProcessError::InvalidState);
+        }
         let record = self.find_mut(id).ok_or(ProcessError::InvalidProcess)?;
         if record.state != ProcessState::Ready {
             return Err(ProcessError::InvalidState);
         }
         record.state = ProcessState::Running;
+        self.current = Some(id);
+        if let Some(index) = self
+            .records
+            .iter()
+            .position(|record| record.is_some_and(|entry| entry.id == id))
+        {
+            self.next_hint = (index + 1) % N.max(1);
+        }
         Ok(())
     }
 
@@ -89,7 +106,54 @@ impl<const N: usize> ProcessTable<N> {
         }
         record.state = ProcessState::Exited;
         record.exit_status = Some(status);
+        if self.current == Some(id) {
+            self.current = None;
+        }
         Ok(())
+    }
+
+    pub fn current(&self) -> Option<ProcessId> {
+        self.current
+    }
+
+    /// Select the next Ready process in round-robin slot order.
+    pub fn dispatch_next(&mut self) -> Result<ProcessId, ProcessError> {
+        if self.current.is_some() {
+            return Err(ProcessError::InvalidState);
+        }
+        if N == 0 {
+            return Err(ProcessError::NoRunnableProcess);
+        }
+        for offset in 0..N {
+            let index = (self.next_hint + offset) % N;
+            if let Some(record) = self.records[index].as_mut()
+                && record.state == ProcessState::Ready
+            {
+                record.state = ProcessState::Running;
+                let id = record.id;
+                self.current = Some(id);
+                self.next_hint = (index + 1) % N;
+                return Ok(id);
+            }
+        }
+        Err(ProcessError::NoRunnableProcess)
+    }
+
+    /// Mark the current process Ready and immediately dispatch the next one.
+    pub fn yield_current(&mut self) -> Result<ProcessId, ProcessError> {
+        let current = self.current.ok_or(ProcessError::NoRunningProcess)?;
+        let record = self.find_mut(current).ok_or(ProcessError::InvalidProcess)?;
+        if record.state != ProcessState::Running {
+            return Err(ProcessError::InvalidState);
+        }
+        record.state = ProcessState::Ready;
+        self.current = None;
+        self.dispatch_next()
+    }
+
+    pub fn exit_current(&mut self, status: i32) -> Result<(), ProcessError> {
+        let current = self.current.ok_or(ProcessError::NoRunningProcess)?;
+        self.exit(current, status)
     }
 
     /// Return `None` while the child is active; reap an exited child and return
@@ -152,7 +216,7 @@ mod tests {
         let child = table.create(Some(parent)).unwrap();
         assert_eq!(table.wait(Some(parent), child), Ok(None));
         assert_eq!(table.wait(None, child), Err(ProcessError::InvalidParent));
-        table.mark_running(child).unwrap();
+        assert_eq!(table.yield_current(), Ok(child));
         table.exit(child, 23).unwrap();
         assert_eq!(table.state(child), Ok(ProcessState::Exited));
         assert_eq!(table.wait(Some(parent), child), Ok(Some(23)));
@@ -180,5 +244,33 @@ mod tests {
         let next = table.create(None).unwrap();
         assert_ne!(first, next);
         assert!(next.get() > first.get());
+    }
+
+    #[test]
+    fn schedules_ready_processes_round_robin_and_skips_exited_records() {
+        let mut table = ProcessTable::<3>::new();
+        let first = table.create(None).unwrap();
+        let second = table.create(None).unwrap();
+        let third = table.create(None).unwrap();
+        assert_eq!(table.dispatch_next(), Ok(first));
+        assert_eq!(table.yield_current(), Ok(second));
+        assert_eq!(table.yield_current(), Ok(third));
+        assert_eq!(table.exit_current(7), Ok(()));
+        assert_eq!(table.dispatch_next(), Ok(first));
+        assert_eq!(table.current(), Some(first));
+        assert_eq!(table.state(second), Ok(ProcessState::Ready));
+        assert_eq!(table.state(third), Ok(ProcessState::Exited));
+    }
+
+    #[test]
+    fn scheduler_reports_empty_and_current_process_errors() {
+        let mut table = ProcessTable::<2>::new();
+        assert_eq!(table.dispatch_next(), Err(ProcessError::NoRunnableProcess));
+        assert_eq!(table.yield_current(), Err(ProcessError::NoRunningProcess));
+        let first = table.create(None).unwrap();
+        table.mark_running(first).unwrap();
+        let second = table.create(None).unwrap();
+        assert_eq!(table.mark_running(second), Err(ProcessError::InvalidState));
+        assert_eq!(table.dispatch_next(), Err(ProcessError::InvalidState));
     }
 }
