@@ -353,7 +353,10 @@ fn user_page_mapping_smoke_test() -> bool {
         return false;
     }
     // SAFETY: the new leaf maps the allocated frame read/write at this virtual address.
-    unsafe { core::ptr::read_volatile(USER_VIRTUAL_ADDRESS as *const u64) == MARKER }
+    let alias = USER_VIRTUAL_ADDRESS as *mut u64;
+    unsafe { core::ptr::write_volatile(alias, MARKER ^ u64::MAX) };
+    // SAFETY: both addresses alias the same exclusively owned physical frame.
+    unsafe { core::ptr::read_volatile(frame as *const u64) == MARKER ^ u64::MAX }
 }
 
 #[panic_handler]
