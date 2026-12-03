@@ -765,16 +765,60 @@ impl Fat16<'_> {
             content_offset = end;
         }
 
+        self.write_directory_entry(slot, name, 0x20, first_cluster, contents.len() as u32)
+    }
+
+    /// Create an 8.3 directory in an existing directory, including `.` and `..` entries.
+    pub fn create_directory(&mut self, path: &[[u8; 11]]) -> Result<(), Fat16Error> {
+        if path.is_empty() || path.iter().any(|name| !valid_short_name(name)) {
+            return Err(Fat16Error::InvalidPath);
+        }
+        let mut parent = FatDirectory::Root;
+        for name in &path[..path.len() - 1] {
+            let entry = self
+                .find_entry(&parent, name)?
+                .ok_or(Fat16Error::NotFound)?;
+            if entry.attributes & 0x10 == 0 {
+                return Err(Fat16Error::NotDirectory);
+            }
+            parent = FatDirectory::Cluster(entry.first_cluster);
+        }
+        let name = &path[path.len() - 1];
+        let slot = self.find_free_directory_slot(&parent, name)?;
+        if self.free_cluster_count()? == 0 {
+            return Err(Fat16Error::NoSpace);
+        }
+        let cluster = self.find_free_cluster_from(2)?.ok_or(Fat16Error::NoSpace)?;
+        let parent_cluster = match parent {
+            FatDirectory::Root => 0,
+            FatDirectory::Cluster(value) => value,
+        };
+        let mut entries = [0u8; 64];
+        initialize_dot_entry(&mut entries[..32], b".          ", cluster);
+        initialize_dot_entry(&mut entries[32..], b"..         ", parent_cluster);
+        self.write_cluster_data(cluster, &entries)?;
+        self.write_fat_entry(cluster, 0xfff8)?;
+        self.write_directory_entry(slot, name, 0x10, cluster, 0)
+    }
+
+    fn write_directory_entry(
+        &mut self,
+        slot: DirectorySlot,
+        short_name: &[u8; 11],
+        attributes: u8,
+        first_cluster: u16,
+        file_size: u32,
+    ) -> Result<(), Fat16Error> {
         let mut sector = [0u8; 512];
         self.device
             .read_blocks(slot.lba, &mut sector)
             .map_err(Fat16Error::Device)?;
         let entry = &mut sector[slot.offset..slot.offset + 32];
         entry.fill(0);
-        entry[..11].copy_from_slice(name);
-        entry[11] = 0x20;
+        entry[..11].copy_from_slice(short_name);
+        entry[11] = attributes;
         entry[26..28].copy_from_slice(&first_cluster.to_le_bytes());
-        entry[28..32].copy_from_slice(&(contents.len() as u32).to_le_bytes());
+        entry[28..32].copy_from_slice(&file_size.to_le_bytes());
         self.device
             .write_blocks(slot.lba, &sector)
             .map_err(Fat16Error::Device)
@@ -964,6 +1008,13 @@ fn scan_directory_sector(
         }
     }
     Ok(None)
+}
+
+fn initialize_dot_entry(entry: &mut [u8], name: &[u8; 11], cluster: u16) {
+    entry.fill(0);
+    entry[..11].copy_from_slice(name);
+    entry[11] = 0x10;
+    entry[26..28].copy_from_slice(&cluster.to_le_bytes());
 }
 
 fn find_short_name(sector: &[u8; 512], name: &[u8; 11]) -> Option<Option<FatDirectoryEntry>> {
@@ -1443,6 +1494,23 @@ mod tests {
         let empty_path = [*b"EMPTY      "];
         assert_eq!(filesystem.create_file(&empty_path, b""), Ok(()));
         assert_eq!(filesystem.read_file(&empty_path, &mut []), Ok(0));
+    }
+
+    #[test]
+    fn fat16_creates_directory_with_dot_entries_and_nested_files() {
+        let mut disk = SparseDisk::make_fat16();
+        let mut filesystem = Fat16::mount(&mut disk).unwrap();
+        let directory = [*b"DIR2       "];
+        assert_eq!(filesystem.create_directory(&directory), Ok(()));
+        assert_eq!(
+            filesystem.create_directory(&directory),
+            Err(Fat16Error::AlreadyExists)
+        );
+        let file_path = [*b"DIR2       ", *b"NOTE    TXT"];
+        assert_eq!(filesystem.create_file(&file_path, b"nested"), Ok(()));
+        let mut readback = [0u8; 6];
+        assert_eq!(filesystem.read_file(&file_path, &mut readback), Ok(6));
+        assert_eq!(&readback, b"nested");
     }
 
     #[test]
