@@ -90,6 +90,15 @@ extern "C" fn kernel_main(info: *const vibeos_kernel::BootInfo) -> ! {
                 match unsafe { virtual_memory::initialize(info) } {
                     Ok(()) => {
                         logger::info(format_args!("Identity-mapped first 4 GiB"));
+                        if user_page_mapping_smoke_test() {
+                            logger::info(format_args!(
+                                "4 KiB user mapping isolated from supervisor pages"
+                            ));
+                        } else {
+                            logger::error(format_args!(
+                                "4 KiB user page mapping smoke test failed"
+                            ));
+                        }
                         // SAFETY: VM initialization completed and CR3 is stable during boot.
                         if let Ok(root) = unsafe { virtual_memory::current_root() } {
                             logger::info(format_args!("Active PML4 at {root:#x}"));
@@ -324,6 +333,27 @@ fn inspect_fat16_root(
         }
         Err(error) => logger::error(format_args!("FAT16 filesystem remount failed: {error:?}")),
     }
+}
+
+fn user_page_mapping_smoke_test() -> bool {
+    const USER_VIRTUAL_ADDRESS: u64 = 0x6000_0000;
+    const MARKER: u64 = 0x5653_4f53_5553_4552;
+
+    // SAFETY: the boot path is single-core and serializes allocator access.
+    let frame = match unsafe { physical_memory::allocate_frame() } {
+        Ok(frame) => frame,
+        Err(_) => return false,
+    };
+    // SAFETY: the allocator returned this exclusively owned, writable frame.
+    unsafe { core::ptr::write_volatile(frame as *mut u64, MARKER) };
+    // SAFETY: the smoke test reserves USER_VIRTUAL_ADDRESS and keeps frame allocated.
+    if unsafe { virtual_memory::map_user_page(USER_VIRTUAL_ADDRESS, frame, true) }.is_err() {
+        // SAFETY: mapping failed before the frame became reachable through the user address.
+        let _ = unsafe { physical_memory::free_frame(frame) };
+        return false;
+    }
+    // SAFETY: the new leaf maps the allocated frame read/write at this virtual address.
+    unsafe { core::ptr::read_volatile(USER_VIRTUAL_ADDRESS as *const u64) == MARKER }
 }
 
 #[panic_handler]

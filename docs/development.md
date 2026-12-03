@@ -50,7 +50,9 @@ The current baseline is the merged framebuffer handoff (PR #7). There are no ope
 | 20f | FAT16 same-directory regular-file rename | FAT16 directory entry lookup (PR #39) | PR #41 open; CI passed |
 | 20g | FAT16 subdirectory cluster-chain growth | FAT16 directory creation and block writes | PR #42 open; CI passed |
 | 20h | FAT16 empty-directory removal and cluster reclamation | FAT16 directory chains and file deletion | PR #43 open; CI passed |
-| 21 | ELF user image loading and initial user-mode entry | GDT/TSS, paging, filesystem | Planned |
+| 21a | 4 KiB user-page mappings while keeping neighboring kernel pages supervisor-only | Physical memory and kernel page tables | In progress; PR #44 |
+| 21b | Ring-3 transition, kernel interrupt stack, and syscall gate | GDT/TSS, IDT, user-page mapping (PR #44) | Planned |
+| 21c | ELF64 user image validation and loading from FAT16 | User-page mapping, FAT16 file reads | Planned |
 | 22 | Task state and context switching | GDT/TSS, IDT, kernel stacks | Planned |
 | 23 | Timer-driven scheduler | Tasks, timer, interrupt-safe switching | Planned |
 | 24 | System call ABI and process lifecycle | User mode, scheduler, process address spaces | Planned |
@@ -132,3 +134,5 @@ PR #41 renames regular files in place within the same directory by replacing the
 PR #42 extends a full subdirectory by allocating and zeroing a free cluster, marking it as end-of-chain in every FAT copy, and linking the prior tail to it. The fixed-size FAT16 root directory remains unchanged. Host coverage fills a directory cluster, adds an overflow entry, and reads it through the extended chain. GitHub Actions run #56 passed on implementation commit `f07ad4b` and run #57 passed on documentation commit `8dc38e0`.
 
 PR #43 removes empty FAT16 subdirectories. It checks all active entries across the bounded cluster chain, permits only `.` and `..`, then unlinks the parent entry and releases the chain in every FAT copy. Nonempty directories are rejected. All 42 host tests pass, including multi-cluster directory removal and reclamation. Both target builds, both Clippy checks, rustfmt, and QEMU OVMF/q35/TCG boot regression passed; QEMU mounted FAT16 and read the 113,664-byte EFI loader without issuing volume writes. GitHub Actions runs #58 through #60 passed across implementation and documentation commits.
+
+PR #44 adds a 4 KiB user-page mapping operation for the current low 4 GiB identity map. It splits only the affected 2 MiB PDE into supervisor-only 4 KiB leaves, then marks the requested leaf and its upper-level path user-accessible. All 43 host tests, both target builds, both Clippy checks, and rustfmt passed. QEMU smoke logs confirm an allocated frame maps at a reserved test VA and the alias reads back correctly; FAT16 boot/read regression also passed. Host tests cover large-page splitting and supervisor-only sibling leaves. CI is pending until the PR is opened.

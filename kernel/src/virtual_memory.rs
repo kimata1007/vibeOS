@@ -6,16 +6,17 @@ use core::{
     sync::atomic::{Ordering, compiler_fence},
 };
 
-use vibeos_kernel::BootInfo;
-
 use crate::physical_memory::{self, PhysicalMemoryError};
+use vibeos_kernel::{BootInfo, page_table::split_large_page_entry};
 
 const PAGE_SIZE: usize = 4096;
 const LARGE_PAGE_SIZE: u64 = 2 * 1024 * 1024;
 const MAPPED_BYTES: u64 = 1 << 32;
 const PAGE_PRESENT: u64 = 1;
 const PAGE_WRITABLE: u64 = 1 << 1;
+const PAGE_USER: u64 = 1 << 2;
 const PAGE_SIZE_FLAG: u64 = 1 << 7;
+const PAGE_ADDRESS_MASK: u64 = 0x000f_ffff_ffff_f000;
 const PAGE_TABLE_FRAMES: usize = 6; // PML4 + PDPT + four page directories.
 const ENTRIES_PER_TABLE: usize = 512;
 
@@ -25,6 +26,7 @@ static mut INITIALIZED: bool = false;
 pub enum VirtualMemoryError {
     InvalidBootInfo,
     UnsupportedAddressRange,
+    InvalidPageTable,
     PhysicalMemory(PhysicalMemoryError),
 }
 
@@ -154,6 +156,111 @@ pub unsafe fn current_root() -> Result<u64, VirtualMemoryError> {
     // SAFETY: CR3 is readable in ring 0 and the caller guarantees serialization.
     unsafe { asm!("mov {}, cr3", out(reg) root, options(nomem, nostack, preserves_flags)) };
     Ok(root)
+}
+
+/// Map a caller-owned physical page at a user-accessible virtual address.
+///
+/// If the address is inside an existing 2 MiB identity mapping, that mapping is
+/// split into supervisor-only 4 KiB leaves before the requested leaf is marked
+/// user accessible. Other pages keep their supervisor permission.
+///
+/// # Safety
+/// The caller must serialize page-table changes, own and reserve the physical
+/// frame, reserve the virtual address, and keep the frame alive while mapped.
+/// Both addresses must be page-aligned and below 4 GiB. The caller is
+/// responsible for installing only pages that may be exposed to user code.
+pub unsafe fn map_user_page(
+    virtual_address: u64,
+    physical_address: u64,
+    writable: bool,
+) -> Result<(), VirtualMemoryError> {
+    const PAGE_SIZE: u64 = 4096;
+    if virtual_address >= MAPPED_BYTES
+        || physical_address >= MAPPED_BYTES
+        || !virtual_address.is_multiple_of(PAGE_SIZE)
+        || !physical_address.is_multiple_of(PAGE_SIZE)
+    {
+        return Err(VirtualMemoryError::UnsupportedAddressRange);
+    }
+    if !unsafe { ptr::addr_of!(INITIALIZED).read() } {
+        return Err(VirtualMemoryError::InvalidBootInfo);
+    }
+
+    // SAFETY: the active page tables remain identity mapped below 4 GiB.
+    let root = unsafe { current_root()? } & PAGE_ADDRESS_MASK;
+    let pml4 = root as *mut u64;
+    let pml4_index = ((virtual_address >> 39) & 0x1ff) as usize;
+    let pdpt_index = ((virtual_address >> 30) & 0x1ff) as usize;
+    let pd_index = ((virtual_address >> 21) & 0x1ff) as usize;
+    let pt_index = ((virtual_address >> 12) & 0x1ff) as usize;
+
+    // SAFETY: the root is the active 4 KiB-aligned PML4 and the index is bounded.
+    let pml4_entry = unsafe { ptr::read_volatile(pml4.add(pml4_index)) };
+    if pml4_entry & PAGE_PRESENT == 0 {
+        return Err(VirtualMemoryError::InvalidPageTable);
+    }
+    let pdpt = (pml4_entry & PAGE_ADDRESS_MASK) as *mut u64;
+    // SAFETY: the present PML4 entry points to a resident page-table frame.
+    let pdpt_entry = unsafe { ptr::read_volatile(pdpt.add(pdpt_index)) };
+    if pdpt_entry & PAGE_PRESENT == 0 {
+        return Err(VirtualMemoryError::InvalidPageTable);
+    }
+    let directory = (pdpt_entry & PAGE_ADDRESS_MASK) as *mut u64;
+    // SAFETY: the present PDPT entry points to a resident page-directory frame.
+    let directory_entry = unsafe { ptr::read_volatile(directory.add(pd_index)) };
+    if directory_entry & PAGE_PRESENT == 0 {
+        return Err(VirtualMemoryError::InvalidPageTable);
+    }
+
+    let table = if directory_entry & PAGE_SIZE_FLAG != 0 {
+        let frame = unsafe { physical_memory::allocate_frame()? };
+        // SAFETY: the frame is newly allocated, aligned, and identity mapped.
+        unsafe { ptr::write_bytes(frame as *mut u8, 0, PAGE_SIZE as usize) };
+        let entries = frame as *mut u64;
+        for index in 0..ENTRIES_PER_TABLE {
+            let Some(entry) = split_large_page_entry(directory_entry, index) else {
+                // SAFETY: the new table is not installed if its source is invalid.
+                let _ = unsafe { physical_memory::free_frame(frame) };
+                return Err(VirtualMemoryError::InvalidPageTable);
+            };
+            // SAFETY: index is bounded to the 512 entries of this allocated table.
+            unsafe { ptr::write_volatile(entries.add(index), entry) };
+        }
+        compiler_fence(Ordering::SeqCst);
+        // SAFETY: the new table is complete before publishing its PDE.
+        unsafe {
+            ptr::write_volatile(
+                directory.add(pd_index),
+                frame | PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER,
+            )
+        };
+        entries
+    } else {
+        (directory_entry & PAGE_ADDRESS_MASK) as *mut u64
+    };
+
+    // SAFETY: the present PDE points to a resident page table and the index is bounded.
+    let old_leaf = unsafe { ptr::read_volatile(table.add(pt_index)) };
+    if old_leaf & PAGE_PRESENT == 0 {
+        return Err(VirtualMemoryError::InvalidPageTable);
+    }
+    let mut leaf = (physical_address & PAGE_ADDRESS_MASK) | PAGE_PRESENT | PAGE_USER;
+    if writable {
+        leaf |= PAGE_WRITABLE;
+    }
+    // SAFETY: the caller reserved this user virtual address and owns the physical frame.
+    unsafe { ptr::write_volatile(table.add(pt_index), leaf) };
+    // User permission is enabled only along this page's path; sibling PTEs remain supervisor-only.
+    // SAFETY: all three table entries are active and resident.
+    unsafe {
+        ptr::write_volatile(pml4.add(pml4_index), pml4_entry | PAGE_USER);
+        ptr::write_volatile(pdpt.add(pdpt_index), pdpt_entry | PAGE_USER);
+        let current_directory_entry = ptr::read_volatile(directory.add(pd_index));
+        ptr::write_volatile(directory.add(pd_index), current_directory_entry | PAGE_USER);
+    }
+    // SAFETY: this invalidates the changed leaf translation on the current CPU.
+    unsafe { asm!("invlpg [{}]", in(reg) virtual_address, options(nostack, preserves_flags)) };
+    Ok(())
 }
 
 const _: () = assert!(size_of::<u64>() == 8);
