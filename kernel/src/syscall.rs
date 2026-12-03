@@ -4,6 +4,7 @@ use crate::user_elf::{USER_IMAGE_MIN, USER_STACK_TOP};
 
 pub const SYS_EXIT: u64 = 0;
 pub const SYS_WRITE: u64 = 1;
+pub const SYS_YIELD: u64 = 2;
 pub const MAX_WRITE_BYTES: usize = 4096;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

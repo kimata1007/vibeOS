@@ -7,7 +7,7 @@ use core::{
 };
 
 use crate::{gdt, logger, pic, user_loader, virtual_memory};
-use vibeos_kernel::syscall::{MAX_WRITE_BYTES, SYS_EXIT, SYS_WRITE};
+use vibeos_kernel::syscall::{MAX_WRITE_BYTES, SYS_EXIT, SYS_WRITE, SYS_YIELD};
 
 const EXCEPTION_COUNT: usize = 32;
 const IRQ_COUNT: usize = 16;
@@ -112,27 +112,28 @@ static USER_SYSCALL_COUNT: AtomicUsize = AtomicUsize::new(0);
 static mut vibeos_user_resume_rsp: u64 = 0;
 
 #[repr(C)]
-struct UserSyscallFrame {
-    rax: u64,
-    rbx: u64,
-    rcx: u64,
-    rdx: u64,
-    rbp: u64,
-    rsi: u64,
-    rdi: u64,
-    _r8: u64,
-    _r9: u64,
-    _r10: u64,
-    _r11: u64,
-    _r12: u64,
-    _r13: u64,
-    _r14: u64,
-    _r15: u64,
-    rip: u64,
-    cs: u64,
-    rflags: u64,
-    rsp: u64,
-    ss: u64,
+#[derive(Clone, Copy)]
+pub(crate) struct UserSyscallFrame {
+    pub(crate) rax: u64,
+    pub(crate) rbx: u64,
+    pub(crate) rcx: u64,
+    pub(crate) rdx: u64,
+    pub(crate) rbp: u64,
+    pub(crate) rsi: u64,
+    pub(crate) rdi: u64,
+    pub(crate) _r8: u64,
+    pub(crate) _r9: u64,
+    pub(crate) _r10: u64,
+    pub(crate) _r11: u64,
+    pub(crate) _r12: u64,
+    pub(crate) _r13: u64,
+    pub(crate) _r14: u64,
+    pub(crate) _r15: u64,
+    pub(crate) rip: u64,
+    pub(crate) cs: u64,
+    pub(crate) rflags: u64,
+    pub(crate) rsp: u64,
+    pub(crate) ss: u64,
 }
 
 unsafe extern "C" {
@@ -468,6 +469,31 @@ pub unsafe fn enter_user(entry: u64, stack: u64) {
     unsafe { vibeos_enter_user(entry, stack) };
 }
 
+pub(crate) fn initial_user_syscall_frame(entry: u64, stack: u64) -> UserSyscallFrame {
+    UserSyscallFrame {
+        rax: 0,
+        rbx: 0,
+        rcx: 0,
+        rdx: 0,
+        rbp: 0,
+        rsi: 0,
+        rdi: 0,
+        _r8: 0,
+        _r9: 0,
+        _r10: 0,
+        _r11: 0,
+        _r12: 0,
+        _r13: 0,
+        _r14: 0,
+        _r15: 0,
+        rip: entry,
+        cs: USER_CODE_SELECTOR,
+        rflags: 0x2,
+        rsp: stack,
+        ss: USER_DATA_SELECTOR,
+    }
+}
+
 pub fn reset_user_syscall_count() {
     USER_SYSCALL_COUNT.store(0, Ordering::Relaxed);
 }
@@ -486,10 +512,12 @@ extern "C" fn vibeos_syscall_dispatcher(frame: *mut UserSyscallFrame) -> u64 {
     match frame.rax {
         SYS_EXIT => {
             let status = frame.rdi as u32 as i32;
-            // The bare ring-3 gate smoke test intentionally has no process record.
-            let _ = user_loader::record_current_process_exit(status);
             USER_SYSCALL_COUNT.fetch_add(1, Ordering::Relaxed);
-            1 // Exit the one-shot user-mode smoke program.
+            match user_loader::exit_or_schedule_user_process(status, frame) {
+                user_loader::UserScheduleAction::Switched => 0,
+                user_loader::UserScheduleAction::Finished
+                | user_loader::UserScheduleAction::Unmanaged => 1,
+            }
         }
         SYS_WRITE => {
             let Ok(length) = usize::try_from(frame.rsi) else {
@@ -509,6 +537,14 @@ extern "C" fn vibeos_syscall_dispatcher(frame: *mut UserSyscallFrame) -> u64 {
             }
             logger::write_bytes(&bytes[..length]);
             frame.rax = length as u64;
+            0
+        }
+        SYS_YIELD => {
+            if user_loader::yield_user_process(frame) {
+                frame.rax = 0;
+            } else {
+                frame.rax = u64::MAX;
+            }
             0
         }
         _ => {
