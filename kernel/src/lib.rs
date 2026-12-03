@@ -466,6 +466,7 @@ pub enum Fat16Error {
     NotFound,
     NotDirectory,
     IsDirectory,
+    CrossDirectoryRenameUnsupported,
     AlreadyExists,
     DirectoryFull,
     NoSpace,
@@ -474,7 +475,7 @@ pub enum Fat16Error {
     BufferTooSmall,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 enum FatDirectory {
     Root,
     Cluster(u16),
@@ -945,6 +946,77 @@ impl Fat16<'_> {
             .read_blocks(slot.lba, &mut sector)
             .map_err(Fat16Error::Device)?;
         sector[slot.offset] = 0xe5;
+        self.device
+            .write_blocks(slot.lba, &sector)
+            .map_err(Fat16Error::Device)
+    }
+
+    /// Rename a regular file within its current directory using an 8.3 name.
+    ///
+    /// Updating the name in the existing directory entry preserves the file's
+    /// cluster chain and is committed with one sector write. Moving files
+    /// between directories is not supported by this operation.
+    pub fn rename_file(
+        &mut self,
+        source: &[[u8; 11]],
+        destination: &[[u8; 11]],
+    ) -> Result<(), Fat16Error> {
+        if source.is_empty()
+            || destination.is_empty()
+            || source
+                .iter()
+                .chain(destination)
+                .any(|name| !valid_short_name(name))
+        {
+            return Err(Fat16Error::InvalidPath);
+        }
+        let mut source_parent = FatDirectory::Root;
+        for name in &source[..source.len() - 1] {
+            let entry = self
+                .find_entry(&source_parent, name)?
+                .ok_or(Fat16Error::NotFound)?;
+            if entry.attributes & 0x10 == 0 {
+                return Err(Fat16Error::NotDirectory);
+            }
+            source_parent = FatDirectory::Cluster(entry.first_cluster);
+        }
+        let mut destination_parent = FatDirectory::Root;
+        for name in &destination[..destination.len() - 1] {
+            let entry = self
+                .find_entry(&destination_parent, name)?
+                .ok_or(Fat16Error::NotFound)?;
+            if entry.attributes & 0x10 == 0 {
+                return Err(Fat16Error::NotDirectory);
+            }
+            destination_parent = FatDirectory::Cluster(entry.first_cluster);
+        }
+        if source_parent != destination_parent {
+            return Err(Fat16Error::CrossDirectoryRenameUnsupported);
+        }
+
+        let source_name = &source[source.len() - 1];
+        let destination_name = &destination[destination.len() - 1];
+        let (slot, entry) = self
+            .find_entry_slot(&source_parent, source_name)?
+            .ok_or(Fat16Error::NotFound)?;
+        if entry.attributes & 0x10 != 0 {
+            return Err(Fat16Error::IsDirectory);
+        }
+        if source_name == destination_name {
+            return Ok(());
+        }
+        if self
+            .find_entry_slot(&destination_parent, destination_name)?
+            .is_some()
+        {
+            return Err(Fat16Error::AlreadyExists);
+        }
+
+        let mut sector = [0u8; 512];
+        self.device
+            .read_blocks(slot.lba, &mut sector)
+            .map_err(Fat16Error::Device)?;
+        sector[slot.offset..slot.offset + 11].copy_from_slice(destination_name);
         self.device
             .write_blocks(slot.lba, &sector)
             .map_err(Fat16Error::Device)
@@ -1751,6 +1823,39 @@ mod tests {
                 .find_entry(&super::FatDirectory::Cluster(4), b"TEST    TXT")
                 .unwrap()
                 .is_some()
+        );
+    }
+
+    #[test]
+    fn fat16_renames_file_in_place_and_preserves_contents() {
+        let mut disk = SparseDisk::make_fat16();
+        let mut filesystem = Fat16::mount(&mut disk).unwrap();
+        let source = [*b"DIR        ", *b"TEST    TXT"];
+        let destination = [*b"DIR        ", *b"RENAMED TXT"];
+        assert_eq!(filesystem.rename_file(&source, &source), Ok(()));
+        assert_eq!(filesystem.rename_file(&source, &destination), Ok(()));
+        assert_eq!(
+            filesystem.read_file(&source, &mut [0u8; 600]),
+            Err(Fat16Error::NotFound)
+        );
+        let mut contents = [0u8; 600];
+        assert_eq!(filesystem.read_file(&destination, &mut contents), Ok(600));
+        assert!(contents[..512].iter().all(|byte| *byte == b'A'));
+        assert!(contents[512..].iter().all(|byte| *byte == b'B'));
+
+        let occupied = [*b"DIR        ", *b"OTHER   TXT"];
+        assert_eq!(filesystem.create_file(&occupied, b"existing"), Ok(()));
+        assert_eq!(
+            filesystem.rename_file(&destination, &occupied),
+            Err(Fat16Error::AlreadyExists)
+        );
+        assert_eq!(
+            filesystem.rename_file(&destination, &[*b"ROOT    TXT"]),
+            Err(Fat16Error::CrossDirectoryRenameUnsupported)
+        );
+        assert_eq!(
+            filesystem.rename_file(&[*b"DIR        "], &[*b"OTHER      "]),
+            Err(Fat16Error::IsDirectory)
         );
     }
 
