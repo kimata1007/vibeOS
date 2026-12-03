@@ -1,14 +1,22 @@
-//! One-shot ELF loader smoke test for the current single-address-space kernel.
+//! One-shot ELF loader and process lifecycle smoke path.
 use alloc::vec::Vec;
+use core::ptr;
 
-use vibeos_kernel::user_elf::{
-    MAX_LOAD_PAGES, PAGE_SIZE, USER_IMAGE_MIN, USER_STACK_PAGE, USER_STACK_TOP, fill_load_page,
-    parse_user_elf,
+use vibeos_kernel::{
+    process::{ProcessError, ProcessId, ProcessTable},
+    user_elf::{
+        MAX_LOAD_PAGES, PAGE_SIZE, USER_IMAGE_MIN, USER_STACK_PAGE, USER_STACK_TOP, fill_load_page,
+        parse_user_elf,
+    },
 };
 
 use crate::{interrupts, logger, physical_memory, virtual_memory};
 
 type UserMapping = (u64, u64);
+const PROCESS_CAPACITY: usize = 8;
+
+static mut PROCESS_TABLE: ProcessTable<PROCESS_CAPACITY> = ProcessTable::new();
+static mut CURRENT_PROCESS_ID: Option<ProcessId> = None;
 
 /// Load a small in-memory ELF into user pages, enter ring 3, then reclaim its pages.
 pub fn ring3_elf_smoke_test() -> bool {
@@ -129,6 +137,18 @@ pub fn run_user_elf(file: &[u8]) -> bool {
             "Private user address space activated: root={root:#x}, kernel={kernel_root:#x}"
         ));
     }
+    let process_id = match begin_process() {
+        Ok(id) => id,
+        Err(error) => {
+            logger::error(format_args!("Process creation failed: {error:?}"));
+            // SAFETY: user root is active but no user code has entered it yet.
+            let _ = unsafe { virtual_memory::activate_root(kernel_root) };
+            reclaim_mappings(root, &mut mappings);
+            // SAFETY: root is now inactive and its user mappings are reclaimed.
+            let _ = unsafe { virtual_memory::destroy_user_address_space(address_space) };
+            return false;
+        }
+    };
     interrupts::reset_user_syscall_count();
     // SAFETY: parser and loader installed the entry and stack as user-accessible pages.
     unsafe { interrupts::enter_user(image.entry, USER_STACK_TOP) };
@@ -137,10 +157,57 @@ pub fn run_user_elf(file: &[u8]) -> bool {
     if unsafe { virtual_memory::activate_root(kernel_root) }.is_err() {
         return false;
     }
+    let exit_status = match reap_process(process_id) {
+        Ok(status) => status,
+        Err(error) => {
+            logger::error(format_args!("Process reap failed: {error:?}"));
+            None
+        }
+    };
+    if let Some(status) = exit_status {
+        logger::info(format_args!(
+            "Process exited: pid={}, status={status}",
+            process_id.get()
+        ));
+    }
     reclaim_mappings(root, &mut mappings);
     // SAFETY: this root is now inactive and all image/stack frames were unmapped.
     let destroyed = unsafe { virtual_memory::destroy_user_address_space(address_space) }.is_ok();
-    exited && destroyed
+    exited && exit_status == Some(0) && destroyed
+}
+
+fn begin_process() -> Result<ProcessId, ProcessError> {
+    // SAFETY: single-core kernel code is the only creator; syscall exit runs with IF clear.
+    let table = unsafe { &mut *ptr::addr_of_mut!(PROCESS_TABLE) };
+    let id = table.create(None)?;
+    if let Err(error) = table.mark_running(id) {
+        let _ = table.wait(None, id);
+        return Err(error);
+    }
+    // SAFETY: process lifecycle calls are serialized on the boot CPU.
+    unsafe { ptr::addr_of_mut!(CURRENT_PROCESS_ID).write(Some(id)) };
+    Ok(id)
+}
+
+/// Record the signed status supplied in the exit syscall's RDI register.
+pub fn record_current_process_exit(status: i32) -> bool {
+    // SAFETY: only the active user process exits, through an interrupt gate with IF clear.
+    let current = unsafe { ptr::addr_of!(CURRENT_PROCESS_ID).read() };
+    let Some(id) = current else {
+        return false;
+    };
+    // SAFETY: syscall dispatch is serialized and this table is not accessed by IRQ handlers.
+    unsafe { &mut *ptr::addr_of_mut!(PROCESS_TABLE) }
+        .exit(id, status)
+        .is_ok()
+}
+
+fn reap_process(id: ProcessId) -> Result<Option<i32>, ProcessError> {
+    // SAFETY: one process runs at a time on this single-core smoke path.
+    let result = unsafe { &mut *ptr::addr_of_mut!(PROCESS_TABLE) }.wait(None, id);
+    // SAFETY: process execution has returned to the kernel caller.
+    unsafe { ptr::addr_of_mut!(CURRENT_PROCESS_ID).write(None) };
+    result
 }
 
 fn reclaim_mappings(root: u64, mappings: &mut Vec<UserMapping>) {

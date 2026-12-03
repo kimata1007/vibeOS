@@ -6,7 +6,7 @@ use core::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-use crate::{gdt, logger, pic, virtual_memory};
+use crate::{gdt, logger, pic, user_loader, virtual_memory};
 use vibeos_kernel::syscall::{MAX_WRITE_BYTES, SYS_EXIT, SYS_WRITE};
 
 const EXCEPTION_COUNT: usize = 32;
@@ -485,6 +485,9 @@ extern "C" fn vibeos_syscall_dispatcher(frame: *mut UserSyscallFrame) -> u64 {
     let frame = unsafe { &mut *frame };
     match frame.rax {
         SYS_EXIT => {
+            let status = frame.rdi as u32 as i32;
+            // The bare ring-3 gate smoke test intentionally has no process record.
+            let _ = user_loader::record_current_process_exit(status);
             USER_SYSCALL_COUNT.fetch_add(1, Ordering::Relaxed);
             1 // Exit the one-shot user-mode smoke program.
         }
