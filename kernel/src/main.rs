@@ -287,8 +287,14 @@ extern "C" fn kernel_main(info: *const vibeos_kernel::BootInfo) -> ! {
         {
             let action = state.handle_event(event);
             match action {
-                DesktopAction::ButtonClicked => {
-                    logger::info(format_args!("Desktop button clicked"));
+                DesktopAction::TerminalOpened => {
+                    logger::info(format_args!("Desktop terminal opened"));
+                }
+                DesktopAction::TerminalSubmitted => {
+                    logger::info(format_args!("Desktop terminal command submitted"));
+                }
+                DesktopAction::TerminalClosed => {
+                    logger::info(format_args!("Desktop terminal closed"));
                 }
                 DesktopAction::SearchSubmitted => {
                     logger::info(format_args!("Desktop search submitted"));
@@ -299,7 +305,7 @@ extern "C" fn kernel_main(info: *const vibeos_kernel::BootInfo) -> ! {
                 DesktopAction::WindowClosed => {
                     logger::info(format_args!("Desktop window closed"));
                 }
-                DesktopAction::None | DesktopAction::Redraw => {}
+                DesktopAction::None | DesktopAction::Redraw | DesktopAction::TerminalChanged => {}
             }
             if action != DesktopAction::None {
                 // SAFETY: the boot framebuffer remains mapped and exclusively kernel-owned.

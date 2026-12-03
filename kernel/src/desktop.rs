@@ -7,17 +7,23 @@ const WINDOW_Y: i32 = 76;
 const WINDOW_WIDTH: u32 = 600;
 const WINDOW_HEIGHT: u32 = 300;
 const WINDOW_TITLE_HEIGHT: u32 = 26;
-const BUTTON_RECT: Rect = Rect::new(18, 82, 118, 30);
+const BUTTON_RECT: Rect = Rect::new(18, 82, 132, 30);
 const SEARCH_RECT: Rect = Rect::new(150, 82, 230, 30);
 const SEARCH_CAPACITY: usize = 32;
 const STATUS_CAPACITY: usize = 32;
+const TERMINAL_INPUT_CAPACITY: usize = 32;
+const TERMINAL_OUTPUT_LINES: usize = 5;
+const TERMINAL_OUTPUT_WIDTH: usize = 40;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DesktopAction {
     None,
     Redraw,
     SearchChanged,
-    ButtonClicked,
+    TerminalOpened,
+    TerminalChanged,
+    TerminalSubmitted,
+    TerminalClosed,
     SearchSubmitted,
     WindowClosed,
 }
@@ -67,6 +73,7 @@ pub struct DesktopState {
     cursor_y: i32,
     mouse_buttons: u8,
     window_open: bool,
+    terminal_open: bool,
     window_x: i32,
     window_y: i32,
     dragging_window: bool,
@@ -76,6 +83,11 @@ pub struct DesktopState {
     search_len: usize,
     status: [u8; STATUS_CAPACITY],
     status_len: usize,
+    terminal_input: [u8; TERMINAL_INPUT_CAPACITY],
+    terminal_input_len: usize,
+    terminal_output: [[u8; TERMINAL_OUTPUT_WIDTH]; TERMINAL_OUTPUT_LINES],
+    terminal_output_lengths: [usize; TERMINAL_OUTPUT_LINES],
+    terminal_output_count: usize,
 }
 
 impl DesktopState {
@@ -89,6 +101,7 @@ impl DesktopState {
             cursor_y: (height / 2).min(max_y) as i32,
             mouse_buttons: 0,
             window_open: true,
+            terminal_open: false,
             window_x: WINDOW_X,
             window_y: WINDOW_Y,
             dragging_window: false,
@@ -98,6 +111,11 @@ impl DesktopState {
             search_len: 0,
             status: [0; STATUS_CAPACITY],
             status_len: 0,
+            terminal_input: [0; TERMINAL_INPUT_CAPACITY],
+            terminal_input_len: 0,
+            terminal_output: [[0; TERMINAL_OUTPUT_WIDTH]; TERMINAL_OUTPUT_LINES],
+            terminal_output_lengths: [0; TERMINAL_OUTPUT_LINES],
+            terminal_output_count: 0,
         }
     }
 
@@ -111,6 +129,21 @@ impl DesktopState {
 
     pub const fn window_position(&self) -> (i32, i32) {
         (self.window_x, self.window_y)
+    }
+
+    pub const fn terminal_open(&self) -> bool {
+        self.terminal_open
+    }
+
+    pub fn terminal_input(&self) -> &[u8] {
+        &self.terminal_input[..self.terminal_input_len]
+    }
+
+    pub fn terminal_output_line(&self, index: usize) -> Option<&[u8]> {
+        if index >= self.terminal_output_count {
+            return None;
+        }
+        Some(&self.terminal_output[index][..self.terminal_output_lengths[index]])
     }
 
     pub const fn button_pressed(&self) -> bool {
@@ -138,7 +171,13 @@ impl DesktopState {
     }
 
     fn handle_key(&mut self, key: crate::KeyEvent) -> DesktopAction {
-        if !self.window_open || !self.search_focused || !key.pressed {
+        if !self.window_open || !key.pressed {
+            return DesktopAction::None;
+        }
+        if self.terminal_open {
+            return self.handle_terminal_key(key);
+        }
+        if !self.search_focused {
             return DesktopAction::None;
         }
         if key.code == 0x0e {
@@ -161,6 +200,81 @@ impl DesktopState {
         self.search[self.search_len] = byte;
         self.search_len += 1;
         DesktopAction::SearchChanged
+    }
+
+    fn handle_terminal_key(&mut self, key: crate::KeyEvent) -> DesktopAction {
+        if key.code == 0x01 {
+            self.terminal_open = false;
+            self.terminal_input_len = 0;
+            return DesktopAction::TerminalClosed;
+        }
+        if key.code == 0x0e {
+            if self.terminal_input_len == 0 {
+                return DesktopAction::None;
+            }
+            self.terminal_input_len -= 1;
+            return DesktopAction::TerminalChanged;
+        }
+        if key.code == 0x1c {
+            return self.submit_terminal_command();
+        }
+        let Some(byte @ b' '..=b'~') = key.ascii else {
+            return DesktopAction::None;
+        };
+        if self.terminal_input_len == TERMINAL_INPUT_CAPACITY {
+            return DesktopAction::None;
+        }
+        self.terminal_input[self.terminal_input_len] = byte;
+        self.terminal_input_len += 1;
+        DesktopAction::TerminalChanged
+    }
+
+    fn submit_terminal_command(&mut self) -> DesktopAction {
+        let mut command_buffer = [0; TERMINAL_INPUT_CAPACITY];
+        command_buffer[..self.terminal_input_len]
+            .copy_from_slice(&self.terminal_input[..self.terminal_input_len]);
+        let command = &command_buffer[..self.terminal_input_len];
+        if command == b"exit" {
+            self.terminal_open = false;
+            self.terminal_input_len = 0;
+            return DesktopAction::TerminalClosed;
+        }
+        if command == b"clear" {
+            self.clear_terminal_output();
+        } else if command == b"help" {
+            self.push_terminal_output(b"Commands: help, clear");
+            self.push_terminal_output(b"echo TEXT, exit");
+        } else if let Some(message) = command.strip_prefix(b"echo ") {
+            self.push_terminal_output(message);
+        } else if !command.is_empty() {
+            self.push_terminal_output(b"Command not found");
+        }
+        self.terminal_input_len = 0;
+        DesktopAction::TerminalSubmitted
+    }
+
+    fn clear_terminal_output(&mut self) {
+        self.terminal_output_count = 0;
+        self.terminal_output_lengths.fill(0);
+    }
+
+    fn push_terminal_output(&mut self, line: &[u8]) {
+        if self.terminal_output_count == TERMINAL_OUTPUT_LINES {
+            self.terminal_output.copy_within(1.., 0);
+            self.terminal_output_lengths.copy_within(1.., 0);
+            self.terminal_output_count -= 1;
+        }
+        let index = self.terminal_output_count;
+        let length = line.len().min(TERMINAL_OUTPUT_WIDTH);
+        self.terminal_output[index][..length].copy_from_slice(&line[..length]);
+        self.terminal_output_lengths[index] = length;
+        self.terminal_output_count += 1;
+    }
+
+    fn open_terminal(&mut self) {
+        self.terminal_open = true;
+        self.terminal_input_len = 0;
+        self.clear_terminal_output();
     }
 
     fn handle_mouse(&mut self, packet: crate::MousePacket) -> DesktopAction {
@@ -190,8 +304,10 @@ impl DesktopState {
         }
 
         if next_left {
-            self.search_focused = self.search_rect().contains(self.cursor_x, self.cursor_y);
-            self.button_pressed = self.button_rect().contains(self.cursor_x, self.cursor_y);
+            self.search_focused =
+                !self.terminal_open && self.search_rect().contains(self.cursor_x, self.cursor_y);
+            self.button_pressed =
+                !self.terminal_open && self.button_rect().contains(self.cursor_x, self.cursor_y);
             if self.close_rect().contains(self.cursor_x, self.cursor_y) {
                 self.window_open = false;
                 self.button_pressed = false;
@@ -211,8 +327,8 @@ impl DesktopState {
             self.button_pressed && self.button_rect().contains(self.cursor_x, self.cursor_y);
         self.button_pressed = false;
         if clicked_button {
-            self.set_status(b"Button clicked");
-            DesktopAction::ButtonClicked
+            self.open_terminal();
+            DesktopAction::TerminalOpened
         } else {
             DesktopAction::Redraw
         }
@@ -336,10 +452,10 @@ mod tests {
         assert!(desktop.button_pressed());
         assert_eq!(
             desktop.handle_event(mouse(0, 0, 0)),
-            DesktopAction::ButtonClicked
+            DesktopAction::TerminalOpened
         );
         assert!(!desktop.button_pressed());
-        assert_eq!(desktop.status_text(), b"Button clicked");
+        assert!(desktop.terminal_open());
 
         desktop.handle_event(mouse(0, 504, 86));
         assert_eq!(desktop.cursor(), (604, 84));
@@ -352,6 +468,94 @@ mod tests {
             desktop.handle_event(key(0x1e, true, Some(b'x'))),
             DesktopAction::None
         );
+    }
+
+    #[test]
+    fn terminal_button_opens_a_bounded_interactive_command_panel() {
+        let mut desktop = DesktopState::new(1280, 800);
+        desktop.handle_event(mouse(0, -540, 230));
+        desktop.handle_event(mouse(1, 0, 0));
+        assert_eq!(
+            desktop.handle_event(mouse(0, 0, 0)),
+            DesktopAction::TerminalOpened
+        );
+        assert!(desktop.terminal_open());
+
+        for byte in b"echo hellp" {
+            desktop.handle_event(key(0x1e, true, Some(*byte)));
+        }
+        assert_eq!(desktop.terminal_input(), b"echo hellp");
+        desktop.handle_event(key(0x0e, true, None));
+        desktop.handle_event(key(0x1e, true, Some(b'o')));
+        assert_eq!(desktop.terminal_input(), b"echo hello");
+        assert_eq!(
+            desktop.handle_event(key(0x1c, true, None)),
+            DesktopAction::TerminalSubmitted
+        );
+        assert!(desktop.terminal_input().is_empty());
+        assert_eq!(desktop.terminal_output_line(0), Some(b"hello".as_slice()));
+
+        for byte in b"help" {
+            desktop.handle_event(key(0x1e, true, Some(*byte)));
+        }
+        desktop.handle_event(key(0x1c, true, None));
+        assert_eq!(desktop.terminal_output_line(0), Some(b"hello".as_slice()));
+        assert_eq!(
+            desktop.terminal_output_line(1),
+            Some(b"Commands: help, clear".as_slice())
+        );
+        assert_eq!(
+            desktop.terminal_output_line(2),
+            Some(b"echo TEXT, exit".as_slice())
+        );
+
+        for byte in b"clear" {
+            desktop.handle_event(key(0x1e, true, Some(*byte)));
+        }
+        desktop.handle_event(key(0x1c, true, None));
+        assert_eq!(desktop.terminal_output_line(0), None);
+        for byte in b"exit" {
+            desktop.handle_event(key(0x1e, true, Some(*byte)));
+        }
+        assert_eq!(
+            desktop.handle_event(key(0x1c, true, None)),
+            DesktopAction::TerminalClosed
+        );
+        assert!(!desktop.terminal_open());
+    }
+
+    #[test]
+    fn terminal_input_and_output_keep_fixed_capacities() {
+        let mut desktop = DesktopState::new(1280, 800);
+        desktop.handle_event(mouse(0, -540, 230));
+        desktop.handle_event(mouse(1, 0, 0));
+        desktop.handle_event(mouse(0, 0, 0));
+        for byte in [b'a'; 40] {
+            desktop.handle_event(key(0x1e, true, Some(byte)));
+        }
+        assert_eq!(desktop.terminal_input().len(), 32);
+        desktop.handle_event(key(0x1c, true, None));
+        assert_eq!(
+            desktop.terminal_output_line(0),
+            Some(b"Command not found".as_slice())
+        );
+
+        for command in [
+            b"echo one".as_slice(),
+            b"echo two",
+            b"echo three",
+            b"echo four",
+            b"echo five",
+            b"echo six",
+        ] {
+            for byte in command {
+                desktop.handle_event(key(0x1e, true, Some(*byte)));
+            }
+            desktop.handle_event(key(0x1c, true, None));
+        }
+        assert_eq!(desktop.terminal_output_line(0), Some(b"two".as_slice()));
+        assert_eq!(desktop.terminal_output_line(4), Some(b"six".as_slice()));
+        assert_eq!(desktop.terminal_output_line(5), None);
     }
 
     #[test]
