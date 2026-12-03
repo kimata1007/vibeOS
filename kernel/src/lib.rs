@@ -468,6 +468,7 @@ pub enum Fat16Error {
     IsDirectory,
     CrossDirectoryRenameUnsupported,
     AlreadyExists,
+    DirectoryNotEmpty,
     DirectoryFull,
     NoSpace,
     FileTooLarge,
@@ -951,6 +952,89 @@ impl Fat16<'_> {
             .map_err(Fat16Error::Device)
     }
 
+    /// Remove an empty FAT16 directory and release its cluster chain.
+    pub fn remove_empty_directory(&mut self, path: &[[u8; 11]]) -> Result<(), Fat16Error> {
+        if path.is_empty() || path.iter().any(|name| !valid_short_name(name)) {
+            return Err(Fat16Error::InvalidPath);
+        }
+        let mut parent = FatDirectory::Root;
+        for name in &path[..path.len() - 1] {
+            let entry = self
+                .find_entry(&parent, name)?
+                .ok_or(Fat16Error::NotFound)?;
+            if entry.attributes & 0x10 == 0 {
+                return Err(Fat16Error::NotDirectory);
+            }
+            parent = FatDirectory::Cluster(entry.first_cluster);
+        }
+        let (slot, entry) = self
+            .find_entry_slot(&parent, &path[path.len() - 1])?
+            .ok_or(Fat16Error::NotFound)?;
+        if entry.attributes & 0x10 == 0 {
+            return Err(Fat16Error::NotDirectory);
+        }
+
+        let mut current = entry.first_cluster;
+        let mut slow = Some(current);
+        let mut fast = Some(current);
+        let mut cluster_count = 0u32;
+        let mut end_marker_seen = false;
+        loop {
+            let base = self.cluster_lba(current)?;
+            cluster_count += 1;
+            if cluster_count > self.volume.cluster_count {
+                return Err(Fat16Error::InvalidClusterChain);
+            }
+            let mut sector = [0u8; 512];
+            for index in 0..self.volume.sectors_per_cluster {
+                self.device
+                    .read_blocks(base + index as u64, &mut sector)
+                    .map_err(Fat16Error::Device)?;
+                for raw in sector.as_chunks::<32>().0 {
+                    if end_marker_seen {
+                        break;
+                    }
+                    if raw[0] == 0 {
+                        end_marker_seen = true;
+                    } else if raw[0] != 0xe5 && !is_dot_directory_entry(raw) {
+                        return Err(Fat16Error::DirectoryNotEmpty);
+                    }
+                }
+            }
+            let Some(next) = self.next_cluster(current)? else {
+                break;
+            };
+            current = next;
+            slow = match slow {
+                Some(cluster) => self.next_cluster(cluster)?,
+                None => None,
+            };
+            fast = match fast {
+                Some(cluster) => self.next_cluster(cluster)?,
+                None => None,
+            };
+            fast = match fast {
+                Some(cluster) => self.next_cluster(cluster)?,
+                None => None,
+            };
+            if slow.is_some() && slow == fast {
+                return Err(Fat16Error::InvalidClusterChain);
+            }
+        }
+
+        self.mark_directory_entry_deleted(slot)?;
+        let mut current = entry.first_cluster;
+        loop {
+            let next = self.next_cluster(current)?;
+            self.write_fat_entry(current, 0)?;
+            match next {
+                Some(cluster) => current = cluster,
+                None => break,
+            }
+        }
+        Ok(())
+    }
+
     /// Rename a regular file within its current directory using an 8.3 name.
     ///
     /// Updating the name in the existing directory entry preserves the file's
@@ -1288,6 +1372,10 @@ fn find_entry_in_sector(
         }
     }
     None
+}
+
+fn is_dot_directory_entry(raw: &[u8; 32]) -> bool {
+    &raw[..11] == b".          " || &raw[..11] == b"..         "
 }
 
 fn valid_short_name(name: &[u8; 11]) -> bool {
@@ -1893,6 +1981,96 @@ mod tests {
         assert_eq!(filesystem.next_cluster(4), Ok(Some(2)));
         let mut contents = [];
         assert_eq!(filesystem.read_file(&overflow, &mut contents), Ok(0));
+    }
+
+    #[test]
+    fn fat16_removes_empty_directories_and_rejects_nonempty_ones() {
+        let mut disk = SparseDisk::make_fat16();
+        let mut filesystem = Fat16::mount(&mut disk).unwrap();
+        let directory = [*b"EMPTY      "];
+        assert_eq!(filesystem.create_directory(&directory), Ok(()));
+        let original_cluster = filesystem
+            .find_entry(&super::FatDirectory::Root, b"EMPTY      ")
+            .unwrap()
+            .unwrap()
+            .first_cluster;
+        assert_eq!(filesystem.remove_empty_directory(&directory), Ok(()));
+        assert_eq!(
+            filesystem.find_entry(&super::FatDirectory::Root, b"EMPTY      "),
+            Ok(None)
+        );
+
+        assert_eq!(filesystem.create_directory(&directory), Ok(()));
+        let reused_cluster = filesystem
+            .find_entry(&super::FatDirectory::Root, b"EMPTY      ")
+            .unwrap()
+            .unwrap()
+            .first_cluster;
+        assert_eq!(reused_cluster, original_cluster);
+        let file = [*b"EMPTY      ", *b"INSIDE  TXT"];
+        assert_eq!(filesystem.create_file(&file, b""), Ok(()));
+        assert_eq!(
+            filesystem.remove_empty_directory(&directory),
+            Err(Fat16Error::DirectoryNotEmpty)
+        );
+        assert_eq!(filesystem.delete_file(&file), Ok(()));
+        assert_eq!(filesystem.remove_empty_directory(&directory), Ok(()));
+        assert_eq!(
+            filesystem.remove_empty_directory(&[*b"MISSING    "]),
+            Err(Fat16Error::NotFound)
+        );
+        assert_eq!(
+            filesystem.remove_empty_directory(&[*b"DIR        "]),
+            Err(Fat16Error::DirectoryNotEmpty)
+        );
+    }
+
+    #[test]
+    fn fat16_removes_and_reclaims_a_multicluster_empty_directory() {
+        let mut disk = SparseDisk::make_fat16();
+        let mut filesystem = Fat16::mount(&mut disk).unwrap();
+        let directory = [*b"DIR2       "];
+        assert_eq!(filesystem.create_directory(&directory), Ok(()));
+        for index in 0..15 {
+            let mut name = *b"FILE00  TXT";
+            name[4] = b'0' + (index / 10) as u8;
+            name[5] = b'0' + (index % 10) as u8;
+            assert_eq!(filesystem.create_file(&[directory[0], name], b""), Ok(()));
+        }
+        let first_cluster = filesystem
+            .find_entry(&super::FatDirectory::Root, b"DIR2       ")
+            .unwrap()
+            .unwrap()
+            .first_cluster;
+        let second_cluster = filesystem.next_cluster(first_cluster).unwrap().unwrap();
+        for index in 0..15 {
+            let mut name = *b"FILE00  TXT";
+            name[4] = b'0' + (index / 10) as u8;
+            name[5] = b'0' + (index % 10) as u8;
+            assert_eq!(filesystem.delete_file(&[directory[0], name]), Ok(()));
+        }
+        assert_eq!(filesystem.remove_empty_directory(&directory), Ok(()));
+
+        let reuse_first = [*b"REUSE2     "];
+        let reuse_second = [*b"REUSE3     "];
+        assert_eq!(filesystem.create_directory(&reuse_first), Ok(()));
+        assert_eq!(filesystem.create_directory(&reuse_second), Ok(()));
+        assert_eq!(
+            filesystem
+                .find_entry(&super::FatDirectory::Root, b"REUSE2     ")
+                .unwrap()
+                .unwrap()
+                .first_cluster,
+            first_cluster
+        );
+        assert_eq!(
+            filesystem
+                .find_entry(&super::FatDirectory::Root, b"REUSE3     ")
+                .unwrap()
+                .unwrap()
+                .first_cluster,
+            second_cluster
+        );
     }
 
     #[test]
