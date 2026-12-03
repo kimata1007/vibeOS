@@ -69,13 +69,33 @@ pub unsafe fn render_desktop(fb: Framebuffer, state: &DesktopState) -> bool {
                 1,
             );
         } else {
+            let mut path_text = [0u8; 13 * 8 + 6];
+            path_text[..5].copy_from_slice(b"ROOT/");
+            let mut path_length = 5;
+            for short_name in state.directory_path() {
+                let entry = vibeos_kernel::desktop::DesktopFileEntry {
+                    short_name: *short_name,
+                    attributes: 0x10,
+                    size: 0,
+                };
+                let mut name = [0; 13];
+                let component = entry.format_name(&mut name);
+                if path_length + component.len() > path_text.len() {
+                    break;
+                }
+                path_text[path_length..path_length + component.len()].copy_from_slice(component);
+                path_length += component.len();
+            }
             canvas.draw_text(
                 42 + offset_x,
                 112 + offset_y,
-                b"ROOT DIRECTORY",
+                &path_text[..path_length],
                 [230, 238, 248],
                 1,
             );
+            if !state.directory_path().is_empty() {
+                canvas.draw_button(500 + offset_x, 108 + offset_y, 76, 24, b"Up", false);
+            }
             canvas.draw_button(
                 42 + offset_x,
                 158 + offset_y,
