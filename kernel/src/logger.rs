@@ -15,6 +15,15 @@ pub fn panic(args: fmt::Arguments<'_>) {
     log("PANIC", args);
 }
 
+/// Write user-provided bytes to COM1 after the syscall layer has validated and copied them.
+pub fn write_bytes(bytes: &[u8]) {
+    let mut serial = SerialWriter;
+    serial.initialize();
+    for byte in bytes {
+        serial.write_byte(*byte);
+    }
+}
+
 fn log(level: &str, args: fmt::Arguments<'_>) {
     let mut serial = SerialWriter;
     serial.initialize();

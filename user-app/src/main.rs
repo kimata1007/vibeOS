@@ -7,9 +7,16 @@ global_asm!(
     ".section .text.entry,\"ax\"",
     ".global _start",
     "_start:",
+    "lea rdi, [rip + vibeos_hello]",
+    "mov esi, 19",
+    "mov eax, 1",
+    "int 0x80",
     "xor eax, eax",
     "int 0x80",
     "ud2",
+    ".section .rodata",
+    "vibeos_hello:",
+    ".ascii \"Hello from VibeOS!\\n\"",
 );
 
 #[panic_handler]
