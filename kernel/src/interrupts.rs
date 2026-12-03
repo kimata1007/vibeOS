@@ -8,7 +8,8 @@ use core::{
 
 use crate::{gdt, keyboard, logger, pic, user_loader, virtual_memory};
 use vibeos_kernel::syscall::{
-    MAX_READ_BYTES, MAX_WRITE_BYTES, SYS_EXIT, SYS_READ, SYS_WRITE, SYS_YIELD,
+    MAX_READ_BYTES, MAX_WRITE_BYTES, SYS_EXIT, SYS_INPUT_EVENT, SYS_READ, SYS_WRITE, SYS_YIELD,
+    USER_INPUT_EVENT_SIZE, UserInputEvent,
 };
 
 const EXCEPTION_COUNT: usize = 32;
@@ -602,6 +603,26 @@ extern "C" fn vibeos_syscall_dispatcher(frame: *mut UserSyscallFrame) -> u64 {
                 return 0;
             }
             frame.rax = count as u64;
+            0
+        }
+        SYS_INPUT_EVENT => {
+            if virtual_memory::validate_user_write_range(frame.rdi, USER_INPUT_EVENT_SIZE).is_err()
+            {
+                frame.rax = u64::MAX;
+                return 0;
+            }
+            let Some(event) = crate::input_events::pop_event() else {
+                frame.rax = 0;
+                return 0;
+            };
+            let bytes = UserInputEvent::from(event).to_bytes();
+            // SAFETY: validate_user_write_range checks the complete fixed ABI record
+            // before an event is removed from the input queues.
+            if unsafe { virtual_memory::copy_to_user(frame.rdi, &bytes) }.is_err() {
+                frame.rax = u64::MAX;
+            } else {
+                frame.rax = 1;
+            }
             0
         }
         _ => {
