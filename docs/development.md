@@ -51,7 +51,7 @@ The current baseline is the merged framebuffer handoff (PR #7). There are no ope
 | 20g | FAT16 subdirectory cluster-chain growth | FAT16 directory creation and block writes | PR #42 open; CI passed |
 | 20h | FAT16 empty-directory removal and cluster reclamation | FAT16 directory chains and file deletion | PR #43 open; CI passed |
 | 21a | 4 KiB user-page mappings while keeping neighboring kernel pages supervisor-only | Physical memory and kernel page tables | PR #44 open; CI passed |
-| 21b | Ring-3 transition, kernel interrupt stack, and syscall gate | GDT/TSS, IDT, user-page mapping (PR #44) | In progress; PR #45 |
+| 21b | Ring-3 transition, kernel interrupt stack, and syscall gate | GDT/TSS, IDT, user-page mapping (PR #44) | PR #45 open; CI passed |
 | 21c | ELF64 user image validation and loading from FAT16 | User-page mapping, FAT16 file reads | Planned |
 | 22 | Task state and context switching | GDT/TSS, IDT, kernel stacks | Planned |
 | 23 | Timer-driven scheduler | Tasks, timer, interrupt-safe switching | Planned |
@@ -137,4 +137,4 @@ PR #43 removes empty FAT16 subdirectories. It checks all active entries across t
 
 PR #44 adds a 4 KiB user-page mapping operation for the current low 4 GiB identity map. It splits only the affected 2 MiB PDE into supervisor-only 4 KiB leaves, then marks the requested leaf and its upper-level path user-accessible. All 43 host tests, both target builds, both Clippy checks, and rustfmt passed. QEMU smoke logs confirm an allocated frame maps at a reserved test VA and writes through that alias are visible through the physical frame; FAT16 boot/read regression also passed. Host tests cover large-page splitting and supervisor-only sibling leaves. GitHub Actions run #62 passed on implementation commit `ef41189`; later PR revisions are rechecked.
 
-PR #45 adds an actual ring-3 transition and one-shot exit syscall. It installs a DPL-3 int 0x80 gate, switches privilege transitions to a dedicated TSS RSP0 stack, clears general registers before IRETQ, and returns from the exit syscall to the saved ring-0 call site while restoring flags and registers. All 43 host tests, both target builds, both Clippy checks, and rustfmt passed. QEMU boot logs confirm a tiny machine-code image entered ring 3 and exited through syscall 0 before continuing kernel execution. CI is pending until the PR is opened.
+PR #45 adds an actual ring-3 transition and one-shot exit syscall. It installs a DPL-3 int 0x80 gate, switches privilege transitions to a dedicated TSS RSP0 stack, clears general registers before IRETQ, and returns from the exit syscall to the saved ring-0 call site while restoring flags and registers. All 43 host tests, both target builds, both Clippy checks, and rustfmt passed. QEMU boot logs confirm a tiny machine-code image entered ring 3 and exited through syscall 0 before continuing kernel execution. GitHub Actions run #64 passed on implementation commit `41de58e`.
