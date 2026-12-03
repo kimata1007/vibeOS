@@ -9,6 +9,7 @@ use core::{arch::global_asm, panic::PanicInfo};
 mod ahci;
 mod framebuffer;
 mod gdt;
+mod input_events;
 mod interrupts;
 mod keyboard;
 mod logger;

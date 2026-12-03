@@ -5,6 +5,7 @@ mod block;
 mod font8x8;
 mod graphics;
 mod heap;
+pub mod input;
 pub mod page_table;
 pub mod process;
 pub mod syscall;

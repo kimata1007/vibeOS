@@ -71,15 +71,25 @@ pub fn pop_scancode() -> Option<u8> {
     Some(byte)
 }
 
-/// Return the next printable ASCII key press, ignoring releases and non-text keys.
-pub fn pop_ascii_byte() -> Option<u8> {
+/// Return the next decoded key transition, including releases and non-text keys.
+pub fn pop_key_event() -> Option<vibeos_kernel::KeyEvent> {
     while let Some(scancode) = pop_scancode() {
         // SAFETY: syscall dispatch is serialized with interrupts disabled on the single CPU.
         let decoder = unsafe { &mut *core::ptr::addr_of_mut!(KEY_DECODER) };
-        let event = decoder
+        if let Some(event) = decoder
             .get_or_insert_with(vibeos_kernel::Set1Decoder::default)
-            .feed(scancode);
-        if let Some(byte) = event.and_then(|event| event.ascii) {
+            .feed(scancode)
+        {
+            return Some(event);
+        }
+    }
+    None
+}
+
+/// Return the next printable ASCII key press, ignoring releases and non-text keys.
+pub fn pop_ascii_byte() -> Option<u8> {
+    while let Some(event) = pop_key_event() {
+        if let Some(byte) = event.ascii {
             return Some(byte);
         }
     }
