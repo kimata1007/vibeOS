@@ -1090,7 +1090,10 @@ impl Fat16<'_> {
                         }
                     }
                     let Some(next) = self.next_cluster(current)? else {
-                        return deleted_slot.ok_or(Fat16Error::DirectoryFull);
+                        return match deleted_slot {
+                            Some(slot) => Ok(slot),
+                            None => self.extend_directory_cluster(current),
+                        };
                     };
                     current = next;
                     slow = match slow {
@@ -1112,6 +1115,17 @@ impl Fat16<'_> {
                 Err(Fat16Error::InvalidClusterChain)
             }
         }
+    }
+
+    fn extend_directory_cluster(&mut self, tail: u16) -> Result<DirectorySlot, Fat16Error> {
+        let cluster = self.find_free_cluster_from(2)?.ok_or(Fat16Error::NoSpace)?;
+        self.write_cluster_data(cluster, &[])?;
+        self.write_fat_entry(cluster, 0xfff8)?;
+        self.write_fat_entry(tail, cluster)?;
+        Ok(DirectorySlot {
+            lba: self.cluster_lba(cluster)?,
+            offset: 0,
+        })
     }
 
     fn free_cluster_count(&mut self) -> Result<u32, Fat16Error> {
@@ -1857,6 +1871,28 @@ mod tests {
             filesystem.rename_file(&[*b"DIR        "], &[*b"OTHER      "]),
             Err(Fat16Error::IsDirectory)
         );
+    }
+
+    #[test]
+    fn fat16_grows_a_full_subdirectory_by_linking_a_zeroed_cluster() {
+        let mut disk = SparseDisk::make_fat16();
+        let mut filesystem = Fat16::mount(&mut disk).unwrap();
+        for index in 0..15 {
+            let mut name = *b"FILE00  TXT";
+            name[4] = b'0' + (index / 10) as u8;
+            name[5] = b'0' + (index % 10) as u8;
+            assert_eq!(
+                filesystem.create_file(&[*b"DIR        ", name], b""),
+                Ok(())
+            );
+        }
+        assert_eq!(filesystem.next_cluster(4), Ok(None));
+
+        let overflow = [*b"DIR        ", *b"OVERFLOWTXT"];
+        assert_eq!(filesystem.create_file(&overflow, b""), Ok(()));
+        assert_eq!(filesystem.next_cluster(4), Ok(Some(2)));
+        let mut contents = [];
+        assert_eq!(filesystem.read_file(&overflow, &mut contents), Ok(0));
     }
 
     #[test]
