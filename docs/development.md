@@ -52,7 +52,7 @@ The current baseline is the merged framebuffer handoff (PR #7). There are no ope
 | 20h | FAT16 empty-directory removal and cluster reclamation | FAT16 directory chains and file deletion | PR #43 open; CI passed |
 | 21a | 4 KiB user-page mappings while keeping neighboring kernel pages supervisor-only | Physical memory and kernel page tables | PR #44 open; CI passed |
 | 21b | Ring-3 transition, kernel interrupt stack, and syscall gate | GDT/TSS, IDT, user-page mapping (PR #44) | PR #45 open; CI passed |
-| 21c | ELF64 user image validation | User mode and bounded ELF parsing | In progress; PR #46 |
+| 21c | ELF64 user image validation | User mode and bounded ELF parsing | PR #46 open; CI passed |
 | 21d | ELF64 PT_LOAD image mapping and BSS initialization | ELF validation (PR #46), user-page mapping | Planned |
 | 21e | FAT16 user program loading and execution | ELF loading, FAT16 file reads, ring-3 exit syscall | Planned |
 | 22 | Task state and context switching | GDT/TSS, IDT, kernel stacks | Planned |
@@ -141,4 +141,4 @@ PR #44 adds a 4 KiB user-page mapping operation for the current low 4 GiB identi
 
 PR #45 adds an actual ring-3 transition and one-shot exit syscall. It installs a DPL-3 int 0x80 gate, switches privilege transitions to a dedicated TSS RSP0 stack, clears general registers before IRETQ, and returns from the exit syscall to the saved ring-0 call site while restoring flags and registers. All 43 host tests, both target builds, both Clippy checks, and rustfmt passed. QEMU boot logs confirm a tiny machine-code image entered ring 3 and exited through syscall 0 before continuing kernel execution. GitHub Actions runs #64 and #65 passed on implementation and documentation commits.
 
-PR #46 adds host-testable validation for static ELF64 x86-64 user images. It checks the ELF header, program-header table, bounded non-overlapping PT_LOAD regions, file ranges, permissions, alignment, and executable entry point. Dynamic linking, interpreters, and TLS are rejected. All 47 host tests, both target builds, both Clippy checks, and rustfmt passed. QEMU boot, ring-3 exit, AHCI/FAT16 mount, and EFI file-read regression passed. The parser returns a fixed-capacity load plan and does not yet map segments or execute an ELF. CI is pending until the PR is opened.
+PR #46 adds host-testable validation for static ELF64 x86-64 user images. It checks the ELF header, program-header table, bounded non-overlapping PT_LOAD regions, file ranges, permissions, alignment, and executable entry point. Dynamic linking, interpreters, and TLS are rejected. All 47 host tests, both target builds, both Clippy checks, and rustfmt passed. QEMU boot, ring-3 exit, AHCI/FAT16 mount, and EFI file-read regression passed. The parser returns a fixed-capacity load plan and does not yet map segments or execute an ELF. GitHub Actions run #66 passed on parser implementation commit `5c7c122`; later PR revisions are rechecked.
