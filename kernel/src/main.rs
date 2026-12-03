@@ -219,6 +219,7 @@ extern "C" fn kernel_main(info: *const vibeos_kernel::BootInfo) -> ! {
     };
     let mut desktop = framebuffer.map(|fb| DesktopState::new(fb.width, fb.height));
 
+    let mut active_disk = None;
     // SAFETY: boot is single-core; no other PCI configuration-space users exist yet.
     let (pci_count, ahci_controller) = unsafe { pci::enumerate_and_log() };
     logger::info(format_args!("PCI functions enumerated: {pci_count}"));
@@ -233,18 +234,21 @@ extern "C" fn kernel_main(info: *const vibeos_kernel::BootInfo) -> ! {
                     geometry.block_count(),
                     geometry.block_size()
                 ));
-                let mut registry = vibeos_kernel::BlockDeviceRegistry::<1>::new();
-                match registry.register(&mut disk) {
-                    Ok(device_id) => match registry.get_mut(device_id) {
-                        Ok(device) => inspect_fat16_root(device, geometry, desktop.as_mut()),
+                {
+                    let mut registry = vibeos_kernel::BlockDeviceRegistry::<1>::new();
+                    match registry.register(&mut disk) {
+                        Ok(device_id) => match registry.get_mut(device_id) {
+                            Ok(device) => inspect_fat16_root(device, geometry, desktop.as_mut()),
+                            Err(error) => {
+                                logger::error(format_args!("AHCI block lookup failed: {error:?}"))
+                            }
+                        },
                         Err(error) => {
-                            logger::error(format_args!("AHCI block lookup failed: {error:?}"))
+                            logger::error(format_args!("AHCI block registration failed: {error:?}"))
                         }
-                    },
-                    Err(error) => {
-                        logger::error(format_args!("AHCI block registration failed: {error:?}"))
                     }
                 }
+                active_disk = Some(disk);
             }
             Err(error) => logger::error(format_args!("AHCI initialization failed: {error:?}")),
         }
@@ -271,7 +275,18 @@ extern "C" fn kernel_main(info: *const vibeos_kernel::BootInfo) -> ! {
     if !info.is_null() {
         logger::info(format_args!("VibeOS kernel entered after ExitBootServices"));
     }
-    if let (Some(fb), Some(state)) = (framebuffer, desktop.as_ref()) {
+    if let Some(disk) = active_disk.as_mut() {
+        desktop_event_loop(framebuffer, desktop.as_mut(), Some(disk));
+    }
+    desktop_event_loop(framebuffer, desktop.as_mut(), None);
+}
+
+fn desktop_event_loop(
+    framebuffer: Option<vibeos_kernel::Framebuffer>,
+    mut desktop: Option<&mut DesktopState>,
+    mut disk: Option<&mut ahci::AhciDisk>,
+) -> ! {
+    if let (Some(fb), Some(state)) = (framebuffer, desktop.as_deref()) {
         // SAFETY: BootInfo still owns the identity-mapped framebuffer and the kernel is its only writer.
         if unsafe { framebuffer::render_desktop(fb, state) } {
             let (cursor_x, cursor_y) = state.cursor();
@@ -287,28 +302,38 @@ extern "C" fn kernel_main(info: *const vibeos_kernel::BootInfo) -> ! {
     }
     loop {
         if let Some(event) = input_events::pop_event()
-            && let (Some(fb), Some(state)) = (framebuffer, desktop.as_mut())
+            && let (Some(fb), Some(state)) = (framebuffer, desktop.as_deref_mut())
         {
             let action = state.handle_event(event);
+            if matches!(
+                action,
+                DesktopAction::DirectoryRequested | DesktopAction::ParentDirectoryRequested
+            ) {
+                reload_desktop_directory(state, disk.as_deref_mut(), action);
+            }
             match action {
                 DesktopAction::TerminalOpened => {
-                    logger::info(format_args!("Desktop terminal opened"));
+                    logger::info(format_args!("Desktop terminal opened"))
                 }
                 DesktopAction::TerminalSubmitted => {
-                    logger::info(format_args!("Desktop terminal command submitted"));
+                    logger::info(format_args!("Desktop terminal command submitted"))
                 }
                 DesktopAction::TerminalClosed => {
-                    logger::info(format_args!("Desktop terminal closed"));
+                    logger::info(format_args!("Desktop terminal closed"))
                 }
                 DesktopAction::SearchSubmitted => {
-                    logger::info(format_args!("Desktop search submitted"));
+                    logger::info(format_args!("Desktop search submitted"))
                 }
                 DesktopAction::SearchChanged => {
-                    logger::info(format_args!("Desktop search field updated"));
+                    logger::info(format_args!("Desktop search field updated"))
                 }
-                DesktopAction::WindowClosed => {
-                    logger::info(format_args!("Desktop window closed"));
+                DesktopAction::DirectoryRequested => {
+                    logger::info(format_args!("Desktop directory open requested"))
                 }
+                DesktopAction::ParentDirectoryRequested => {
+                    logger::info(format_args!("Desktop parent directory requested"))
+                }
+                DesktopAction::WindowClosed => logger::info(format_args!("Desktop window closed")),
                 DesktopAction::None | DesktopAction::Redraw | DesktopAction::TerminalChanged => {}
             }
             if action != DesktopAction::None {
@@ -321,6 +346,67 @@ extern "C" fn kernel_main(info: *const vibeos_kernel::BootInfo) -> ! {
         // Re-enable IRQs before halting so the idle loop remains wakeable after
         // ring-3/syscall smoke paths that may have returned with IF cleared.
         unsafe { core::arch::asm!("sti", "hlt", options(nomem, nostack)) };
+    }
+}
+
+fn reload_desktop_directory(
+    state: &mut DesktopState,
+    disk: Option<&mut ahci::AhciDisk>,
+    action: DesktopAction,
+) {
+    let Some(disk) = disk else {
+        logger::error(format_args!("Directory navigation requires an AHCI disk"));
+        return;
+    };
+    let mut candidate = [[0u8; 11]; 9];
+    let current = state.directory_path();
+    let mut candidate_len = current.len();
+    candidate[..candidate_len].copy_from_slice(current);
+    match action {
+        DesktopAction::DirectoryRequested => {
+            let Some(entry) = state.requested_directory() else {
+                return;
+            };
+            if candidate_len == candidate.len() || !entry.is_directory() {
+                return;
+            }
+            candidate[candidate_len] = entry.short_name;
+            candidate_len += 1;
+        }
+        DesktopAction::ParentDirectoryRequested if candidate_len != 0 => candidate_len -= 1,
+        _ => return,
+    }
+    let device: &mut dyn vibeos_kernel::BlockDevice = disk;
+    let Ok(mut filesystem) = vibeos_kernel::Fat16::mount(device) else {
+        logger::error(format_args!(
+            "FAT16 remount failed during directory navigation"
+        ));
+        return;
+    };
+    let mut raw_entries = [vibeos_kernel::FatDirectoryEntry::default(); 16];
+    let count = match filesystem.list_directory(&candidate[..candidate_len], &mut raw_entries) {
+        Ok(count) => count,
+        Err(error) => {
+            logger::error(format_args!("FAT16 directory navigation failed: {error:?}"));
+            return;
+        }
+    };
+    let mut entries = [vibeos_kernel::desktop::DesktopFileEntry {
+        short_name: [0; 11],
+        attributes: 0,
+        size: 0,
+    }; 16];
+    for (target, source) in entries.iter_mut().zip(&raw_entries[..count]) {
+        *target = vibeos_kernel::desktop::DesktopFileEntry {
+            short_name: source.short_name,
+            attributes: source.attributes,
+            size: source.file_size,
+        };
+    }
+    if !state.set_directory(&candidate[..candidate_len], &entries[..count]) {
+        logger::error(format_args!("Desktop directory capacity exceeded"));
+    } else {
+        logger::info(format_args!("Desktop directory loaded: entries={count}"));
     }
 }
 

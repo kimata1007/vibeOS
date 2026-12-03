@@ -15,6 +15,10 @@ const TERMINAL_INPUT_CAPACITY: usize = 32;
 const TERMINAL_OUTPUT_LINES: usize = 5;
 const TERMINAL_OUTPUT_WIDTH: usize = 40;
 const FILE_ENTRY_CAPACITY: usize = 16;
+const DIRECTORY_PATH_CAPACITY: usize = 8;
+const FILE_ROW_Y: i32 = 226;
+const FILE_ROW_HEIGHT: i32 = 20;
+const UP_BUTTON_RECT: Rect = Rect::new(500, 108, 76, 24);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DesktopFileEntry {
@@ -82,6 +86,8 @@ pub enum DesktopAction {
     TerminalSubmitted,
     TerminalClosed,
     SearchSubmitted,
+    DirectoryRequested,
+    ParentDirectoryRequested,
     WindowClosed,
 }
 
@@ -147,6 +153,11 @@ pub struct DesktopState {
     terminal_output_count: usize,
     files: [DesktopFileEntry; FILE_ENTRY_CAPACITY],
     file_count: usize,
+    directory_path: [[u8; 11]; DIRECTORY_PATH_CAPACITY],
+    directory_depth: usize,
+    pressed_file: Option<usize>,
+    up_pressed: bool,
+    directory_request: Option<DesktopFileEntry>,
 }
 
 impl DesktopState {
@@ -177,6 +188,11 @@ impl DesktopState {
             terminal_output_count: 0,
             files: [DesktopFileEntry::EMPTY; FILE_ENTRY_CAPACITY],
             file_count: 0,
+            directory_path: [[0; 11]; DIRECTORY_PATH_CAPACITY],
+            directory_depth: 0,
+            pressed_file: None,
+            up_pressed: false,
+            directory_request: None,
         }
     }
 
@@ -225,6 +241,28 @@ impl DesktopState {
             size,
         };
         self.file_count += 1;
+        true
+    }
+
+    pub fn directory_path(&self) -> &[[u8; 11]] {
+        &self.directory_path[..self.directory_depth]
+    }
+
+    pub fn requested_directory(&mut self) -> Option<DesktopFileEntry> {
+        self.directory_request.take()
+    }
+
+    /// Replace the visible directory only after storage has loaded the requested path.
+    pub fn set_directory(&mut self, path: &[[u8; 11]], entries: &[DesktopFileEntry]) -> bool {
+        if path.len() > DIRECTORY_PATH_CAPACITY || entries.len() > FILE_ENTRY_CAPACITY {
+            return false;
+        }
+        self.directory_path.fill([0; 11]);
+        self.directory_path[..path.len()].copy_from_slice(path);
+        self.directory_depth = path.len();
+        self.files.fill(DesktopFileEntry::EMPTY);
+        self.files[..entries.len()].copy_from_slice(entries);
+        self.file_count = entries.len();
         true
     }
 
@@ -390,6 +428,14 @@ impl DesktopState {
                 !self.terminal_open && self.search_rect().contains(self.cursor_x, self.cursor_y);
             self.button_pressed =
                 !self.terminal_open && self.button_rect().contains(self.cursor_x, self.cursor_y);
+            self.pressed_file = if !self.terminal_open {
+                self.file_index_at(self.cursor_x, self.cursor_y)
+            } else {
+                None
+            };
+            self.up_pressed = !self.terminal_open
+                && self.directory_depth != 0
+                && self.up_rect().contains(self.cursor_x, self.cursor_y);
             if self.close_rect().contains(self.cursor_x, self.cursor_y) {
                 self.window_open = false;
                 self.button_pressed = false;
@@ -405,9 +451,23 @@ impl DesktopState {
         }
 
         self.dragging_window = false;
+        let clicked_file = self.pressed_file.take().and_then(|index| {
+            (self.file_index_at(self.cursor_x, self.cursor_y) == Some(index))
+                .then(|| self.file_entry(index))
+                .flatten()
+        });
+        let clicked_up = self.up_pressed && self.up_rect().contains(self.cursor_x, self.cursor_y);
+        self.up_pressed = false;
         let clicked_button =
             self.button_pressed && self.button_rect().contains(self.cursor_x, self.cursor_y);
         self.button_pressed = false;
+        if clicked_up {
+            return DesktopAction::ParentDirectoryRequested;
+        }
+        if let Some(entry) = clicked_file.filter(|entry| entry.is_directory()) {
+            self.directory_request = Some(entry);
+            return DesktopAction::DirectoryRequested;
+        }
         if clicked_button {
             self.open_terminal();
             DesktopAction::TerminalOpened
@@ -444,6 +504,20 @@ impl DesktopState {
         )
     }
 
+    fn up_rect(&self) -> Rect {
+        UP_BUTTON_RECT.translated(self.window_x - WINDOW_X, self.window_y - WINDOW_Y)
+    }
+
+    fn file_index_at(&self, x: i32, y: i32) -> Option<usize> {
+        let local_x = x - self.window_x;
+        let local_y = y - self.window_y;
+        if !(32..590).contains(&local_x) || local_y < FILE_ROW_Y - WINDOW_Y {
+            return None;
+        }
+        let index = ((local_y - (FILE_ROW_Y - WINDOW_Y)) / FILE_ROW_HEIGHT) as usize;
+        (index < self.file_count.min(7)).then_some(index)
+    }
+
     fn window_size(&self) -> (u32, u32) {
         (
             self.width.saturating_sub(48).min(WINDOW_WIDTH),
@@ -473,7 +547,7 @@ impl DesktopState {
 
 #[cfg(test)]
 mod tests {
-    use super::{DesktopAction, DesktopState, FILE_ENTRY_CAPACITY};
+    use super::{DesktopAction, DesktopFileEntry, DesktopState, FILE_ENTRY_CAPACITY};
     use crate::{KeyEvent, MousePacket, input::InputEvent};
 
     fn mouse(buttons: u8, delta_x: i16, delta_y: i16) -> InputEvent {
@@ -662,6 +736,74 @@ mod tests {
         }
         assert!(!desktop.add_file_entry(*b"EXTRA   TXT", 0x20, 0));
         assert_eq!(desktop.file_count(), FILE_ENTRY_CAPACITY);
+    }
+
+    #[test]
+    fn file_manager_requests_directory_open_and_parent_navigation_on_click_release() {
+        let mut desktop = DesktopState::new(1280, 800);
+        desktop.set_directory(
+            &[],
+            &[DesktopFileEntry {
+                short_name: *b"EFI        ",
+                attributes: 0x10,
+                size: 0,
+            }],
+        );
+        desktop.handle_event(mouse(0, -540, 174));
+        assert_eq!(desktop.cursor(), (100, 226));
+        desktop.handle_event(mouse(1, 0, 0));
+        assert_eq!(
+            desktop.handle_event(mouse(0, 0, 0)),
+            DesktopAction::DirectoryRequested
+        );
+        let requested = desktop.requested_directory().unwrap();
+        assert_eq!(requested.short_name, *b"EFI        ");
+        assert!(desktop.set_directory(
+            &[*b"EFI        "],
+            &[DesktopFileEntry {
+                short_name: *b"BOOT       ",
+                attributes: 0x10,
+                size: 0,
+            }],
+        ));
+        assert_eq!(desktop.directory_path(), &[*b"EFI        "]);
+        assert_eq!(desktop.file_entry(0).unwrap().short_name, *b"BOOT       ");
+
+        desktop.handle_event(mouse(0, 420, 106));
+        assert_eq!(desktop.cursor(), (520, 120));
+        desktop.handle_event(mouse(1, 0, 0));
+        assert_eq!(
+            desktop.handle_event(mouse(0, 0, 0)),
+            DesktopAction::ParentDirectoryRequested
+        );
+    }
+
+    #[test]
+    fn file_manager_does_not_open_a_directory_when_release_is_outside_the_row() {
+        let mut desktop = DesktopState::new(1280, 800);
+        desktop.add_file_entry(*b"EFI        ", 0x10, 0);
+        desktop.handle_event(mouse(0, -540, 174));
+        desktop.handle_event(mouse(1, 0, 0));
+        assert_eq!(
+            desktop.handle_event(mouse(0, 800, 0)),
+            DesktopAction::Redraw
+        );
+        assert_eq!(desktop.requested_directory(), None);
+    }
+
+    #[test]
+    fn directory_replacement_rejects_excess_depth_without_losing_current_listing() {
+        let mut desktop = DesktopState::new(1280, 800);
+        let existing = [DesktopFileEntry {
+            short_name: *b"KEEP    TXT",
+            attributes: 0x20,
+            size: 4,
+        }];
+        assert!(desktop.set_directory(&[], &existing));
+        let too_deep = [*b"DIR        "; 9];
+        assert!(!desktop.set_directory(&too_deep, &[]));
+        assert!(desktop.directory_path().is_empty());
+        assert_eq!(desktop.file_entry(0), Some(existing[0]));
     }
 
     #[test]
