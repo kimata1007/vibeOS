@@ -6,6 +6,7 @@ mod font8x8;
 mod graphics;
 mod heap;
 pub mod page_table;
+pub mod syscall;
 pub mod task;
 pub mod user_elf;
 

@@ -7,7 +7,7 @@ use core::{
 };
 
 use crate::physical_memory::{self, PhysicalMemoryError};
-use vibeos_kernel::{BootInfo, page_table::split_large_page_entry};
+use vibeos_kernel::{BootInfo, page_table::split_large_page_entry, syscall::validate_user_range};
 
 const PAGE_SIZE: usize = 4096;
 const LARGE_PAGE_SIZE: u64 = 2 * 1024 * 1024;
@@ -27,6 +27,7 @@ pub enum VirtualMemoryError {
     InvalidBootInfo,
     UnsupportedAddressRange,
     InvalidPageTable,
+    InvalidUserRange,
     PhysicalMemory(PhysicalMemoryError),
 }
 
@@ -316,6 +317,90 @@ pub unsafe fn unmap_user_page(virtual_address: u64) -> Result<u64, VirtualMemory
     // SAFETY: invalidate the stale translation for this page on the current CPU.
     unsafe { asm!("invlpg [{}]", in(reg) virtual_address, options(nostack, preserves_flags)) };
     Ok(mapped_frame)
+}
+
+/// Copy bytes from user memory after checking the complete mapping path and range.
+///
+/// # Safety
+/// Call with interrupts disabled on this single-core implementation so another
+/// execution context cannot unmap the verified pages before they are copied.
+pub unsafe fn copy_from_user(
+    source: u64,
+    destination: &mut [u8],
+) -> Result<(), VirtualMemoryError> {
+    if destination.is_empty() {
+        return Ok(());
+    }
+    validate_user_range(source, destination.len())
+        .map_err(|_| VirtualMemoryError::InvalidUserRange)?;
+    let end = source
+        .checked_add(destination.len() as u64)
+        .ok_or(VirtualMemoryError::InvalidUserRange)?;
+    let mut page_address = source & !((PAGE_SIZE as u64) - 1);
+    let last_page = (end - 1) & !((PAGE_SIZE as u64) - 1);
+    loop {
+        // SAFETY: helper bounds table indices and verifies present user-accessible entries.
+        if !unsafe { is_user_page_mapped(page_address)? } {
+            return Err(VirtualMemoryError::InvalidUserRange);
+        }
+        if page_address == last_page {
+            break;
+        }
+        page_address = page_address
+            .checked_add(PAGE_SIZE as u64)
+            .ok_or(VirtualMemoryError::InvalidUserRange)?;
+    }
+
+    // SAFETY: every page touched was verified present and user accessible; caller prevents
+    // concurrent unmapping while IF is clear.
+    unsafe {
+        ptr::copy_nonoverlapping(
+            source as *const u8,
+            destination.as_mut_ptr(),
+            destination.len(),
+        )
+    };
+    Ok(())
+}
+
+unsafe fn is_user_page_mapped(virtual_address: u64) -> Result<bool, VirtualMemoryError> {
+    if virtual_address >= MAPPED_BYTES
+        || !virtual_address.is_multiple_of(PAGE_SIZE as u64)
+        || !unsafe { ptr::addr_of!(INITIALIZED).read() }
+    {
+        return Ok(false);
+    }
+    // SAFETY: active page tables reside in the identity map and indices are bounded.
+    let root = unsafe { current_root()? } & PAGE_ADDRESS_MASK;
+    let pml4 = root as *mut u64;
+    let pml4_index = ((virtual_address >> 39) & 0x1ff) as usize;
+    let pdpt_index = ((virtual_address >> 30) & 0x1ff) as usize;
+    let pd_index = ((virtual_address >> 21) & 0x1ff) as usize;
+    let pt_index = ((virtual_address >> 12) & 0x1ff) as usize;
+
+    // SAFETY: index is bounded and a present entry points to an identity-mapped table.
+    let pml4_entry = unsafe { ptr::read_volatile(pml4.add(pml4_index)) };
+    if pml4_entry & (PAGE_PRESENT | PAGE_USER) != (PAGE_PRESENT | PAGE_USER) {
+        return Ok(false);
+    }
+    let pdpt = (pml4_entry & PAGE_ADDRESS_MASK) as *mut u64;
+    // SAFETY: the present user PML4 entry points to a resident PDPT.
+    let pdpt_entry = unsafe { ptr::read_volatile(pdpt.add(pdpt_index)) };
+    if pdpt_entry & (PAGE_PRESENT | PAGE_USER) != (PAGE_PRESENT | PAGE_USER) {
+        return Ok(false);
+    }
+    let directory = (pdpt_entry & PAGE_ADDRESS_MASK) as *mut u64;
+    // SAFETY: the present user PDPT entry points to a resident page directory.
+    let directory_entry = unsafe { ptr::read_volatile(directory.add(pd_index)) };
+    if directory_entry & (PAGE_PRESENT | PAGE_USER) != (PAGE_PRESENT | PAGE_USER)
+        || directory_entry & PAGE_SIZE_FLAG != 0
+    {
+        return Ok(false);
+    }
+    let table = (directory_entry & PAGE_ADDRESS_MASK) as *mut u64;
+    // SAFETY: the present PDE points to a resident page table.
+    let leaf = unsafe { ptr::read_volatile(table.add(pt_index)) };
+    Ok(leaf & (PAGE_PRESENT | PAGE_USER) == (PAGE_PRESENT | PAGE_USER))
 }
 
 const _: () = assert!(size_of::<u64>() == 8);

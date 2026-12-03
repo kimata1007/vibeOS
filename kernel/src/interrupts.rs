@@ -6,7 +6,8 @@ use core::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-use crate::{gdt, logger, pic};
+use crate::{gdt, logger, pic, virtual_memory};
+use vibeos_kernel::syscall::{MAX_WRITE_BYTES, SYS_EXIT, SYS_WRITE};
 
 const EXCEPTION_COUNT: usize = 32;
 const IRQ_COUNT: usize = 16;
@@ -113,7 +114,20 @@ static mut vibeos_user_resume_rsp: u64 = 0;
 #[repr(C)]
 struct UserSyscallFrame {
     rax: u64,
-    _registers: [u64; 14],
+    rbx: u64,
+    rcx: u64,
+    rdx: u64,
+    rbp: u64,
+    rsi: u64,
+    rdi: u64,
+    _r8: u64,
+    _r9: u64,
+    _r10: u64,
+    _r11: u64,
+    _r12: u64,
+    _r13: u64,
+    _r14: u64,
+    _r15: u64,
     rip: u64,
     cs: u64,
     rflags: u64,
@@ -470,9 +484,29 @@ extern "C" fn vibeos_syscall_dispatcher(frame: *mut UserSyscallFrame) -> u64 {
     // SAFETY: the assembly stub passes the saved register and hardware frame.
     let frame = unsafe { &mut *frame };
     match frame.rax {
-        0 => {
+        SYS_EXIT => {
             USER_SYSCALL_COUNT.fetch_add(1, Ordering::Relaxed);
             1 // Exit the one-shot user-mode smoke program.
+        }
+        SYS_WRITE => {
+            let Ok(length) = usize::try_from(frame.rsi) else {
+                frame.rax = u64::MAX;
+                return 0;
+            };
+            if length > MAX_WRITE_BYTES {
+                frame.rax = u64::MAX;
+                return 0;
+            }
+            let mut bytes = [0u8; MAX_WRITE_BYTES];
+            // SAFETY: syscall entry uses an interrupt gate (IF clear); copy_from_user verifies
+            // every page in the bounded user range before reading it from the shared address space.
+            if unsafe { virtual_memory::copy_from_user(frame.rdi, &mut bytes[..length]) }.is_err() {
+                frame.rax = u64::MAX;
+                return 0;
+            }
+            logger::write_bytes(&bytes[..length]);
+            frame.rax = length as u64;
+            0
         }
         _ => {
             frame.rax = u64::MAX;
