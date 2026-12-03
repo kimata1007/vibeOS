@@ -14,6 +14,63 @@ const STATUS_CAPACITY: usize = 32;
 const TERMINAL_INPUT_CAPACITY: usize = 32;
 const TERMINAL_OUTPUT_LINES: usize = 5;
 const TERMINAL_OUTPUT_WIDTH: usize = 40;
+const FILE_ENTRY_CAPACITY: usize = 16;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DesktopFileEntry {
+    pub short_name: [u8; 11],
+    pub attributes: u8,
+    pub size: u32,
+}
+
+impl DesktopFileEntry {
+    const EMPTY: Self = Self {
+        short_name: [0; 11],
+        attributes: 0,
+        size: 0,
+    };
+
+    pub const fn is_directory(self) -> bool {
+        self.attributes & 0x10 != 0
+    }
+
+    pub fn format_name(self, output: &mut [u8; 13]) -> &[u8] {
+        let base_len = self.short_name[..8]
+            .iter()
+            .rposition(|byte| *byte != b' ')
+            .map_or(0, |index| index + 1);
+        let extension_len = self.short_name[8..]
+            .iter()
+            .rposition(|byte| *byte != b' ')
+            .map_or(0, |index| index + 1);
+        let mut length = 0;
+        for byte in &self.short_name[..base_len] {
+            output[length] = if byte.is_ascii_graphic() || *byte == b' ' {
+                *byte
+            } else {
+                b'?'
+            };
+            length += 1;
+        }
+        if extension_len != 0 {
+            output[length] = b'.';
+            length += 1;
+            for byte in &self.short_name[8..8 + extension_len] {
+                output[length] = if byte.is_ascii_graphic() || *byte == b' ' {
+                    *byte
+                } else {
+                    b'?'
+                };
+                length += 1;
+            }
+        }
+        if self.is_directory() && length < output.len() {
+            output[length] = b'/';
+            length += 1;
+        }
+        &output[..length]
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DesktopAction {
@@ -88,6 +145,8 @@ pub struct DesktopState {
     terminal_output: [[u8; TERMINAL_OUTPUT_WIDTH]; TERMINAL_OUTPUT_LINES],
     terminal_output_lengths: [usize; TERMINAL_OUTPUT_LINES],
     terminal_output_count: usize,
+    files: [DesktopFileEntry; FILE_ENTRY_CAPACITY],
+    file_count: usize,
 }
 
 impl DesktopState {
@@ -116,6 +175,8 @@ impl DesktopState {
             terminal_output: [[0; TERMINAL_OUTPUT_WIDTH]; TERMINAL_OUTPUT_LINES],
             terminal_output_lengths: [0; TERMINAL_OUTPUT_LINES],
             terminal_output_count: 0,
+            files: [DesktopFileEntry::EMPTY; FILE_ENTRY_CAPACITY],
+            file_count: 0,
         }
     }
 
@@ -144,6 +205,27 @@ impl DesktopState {
             return None;
         }
         Some(&self.terminal_output[index][..self.terminal_output_lengths[index]])
+    }
+
+    pub const fn file_count(&self) -> usize {
+        self.file_count
+    }
+
+    pub fn file_entry(&self, index: usize) -> Option<DesktopFileEntry> {
+        (index < self.file_count).then_some(self.files[index])
+    }
+
+    pub fn add_file_entry(&mut self, short_name: [u8; 11], attributes: u8, size: u32) -> bool {
+        if self.file_count == FILE_ENTRY_CAPACITY {
+            return false;
+        }
+        self.files[self.file_count] = DesktopFileEntry {
+            short_name,
+            attributes,
+            size,
+        };
+        self.file_count += 1;
+        true
     }
 
     pub const fn button_pressed(&self) -> bool {
@@ -391,7 +473,7 @@ impl DesktopState {
 
 #[cfg(test)]
 mod tests {
-    use super::{DesktopAction, DesktopState};
+    use super::{DesktopAction, DesktopState, FILE_ENTRY_CAPACITY};
     use crate::{KeyEvent, MousePacket, input::InputEvent};
 
     fn mouse(buttons: u8, delta_x: i16, delta_y: i16) -> InputEvent {
@@ -556,6 +638,30 @@ mod tests {
         assert_eq!(desktop.terminal_output_line(0), Some(b"two".as_slice()));
         assert_eq!(desktop.terminal_output_line(4), Some(b"six".as_slice()));
         assert_eq!(desktop.terminal_output_line(5), None);
+    }
+
+    #[test]
+    fn file_manager_keeps_a_bounded_copy_of_short_directory_entries() {
+        let mut desktop = DesktopState::new(1280, 800);
+        assert!(desktop.add_file_entry(*b"EFI        ", 0x10, 0));
+        assert!(desktop.add_file_entry(*b"README  TXT", 0x20, 1234));
+        assert_eq!(desktop.file_count(), 2);
+        let directory = desktop.file_entry(0).unwrap();
+        assert!(directory.is_directory());
+        assert_eq!(directory.short_name, *b"EFI        ");
+        let mut display_name = [0; 13];
+        assert_eq!(directory.format_name(&mut display_name), b"EFI/");
+        let file = desktop.file_entry(1).unwrap();
+        assert!(!file.is_directory());
+        assert_eq!(file.size, 1234);
+        assert_eq!(file.format_name(&mut display_name), b"README.TXT");
+        assert_eq!(desktop.file_entry(2), None);
+
+        for _ in 2..FILE_ENTRY_CAPACITY {
+            assert!(desktop.add_file_entry(*b"ITEM    TXT", 0x20, 0));
+        }
+        assert!(!desktop.add_file_entry(*b"EXTRA   TXT", 0x20, 0));
+        assert_eq!(desktop.file_count(), FILE_ENTRY_CAPACITY);
     }
 
     #[test]
