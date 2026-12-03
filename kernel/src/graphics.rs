@@ -164,6 +164,89 @@ impl<'a> Canvas<'a> {
         }
     }
 
+    /// Draw a filled desktop window with a title bar and close control.
+    pub fn draw_window_frame(&mut self, x: i32, y: i32, width: u32, height: u32, title: &[u8]) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        self.fill_rect(x, y, width, height, [24, 34, 49]);
+        let title_height = height.min(26);
+        self.fill_rect(x, y, width, title_height, [38, 55, 76]);
+        self.draw_text(
+            x.saturating_add(10),
+            y.saturating_add(8),
+            title,
+            [241, 246, 252],
+            1,
+        );
+        if width >= 22 && title_height >= 18 {
+            let close_x = x.saturating_add(width.min(i32::MAX as u32) as i32 - 20);
+            self.stroke_rect(close_x, y.saturating_add(4), 14, 14, [224, 107, 125]);
+            self.draw_text(
+                close_x.saturating_add(3),
+                y.saturating_add(7),
+                b"x",
+                [255, 225, 230],
+                1,
+            );
+        }
+        self.stroke_rect(x, y, width, height, [50, 67, 86]);
+    }
+
+    /// Draw a labeled button with a simple pressed/unpressed visual state.
+    pub fn draw_button(
+        &mut self,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        label: &[u8],
+        pressed: bool,
+    ) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        let fill = if pressed { [38, 82, 94] } else { [47, 66, 88] };
+        self.fill_rect(x, y, width, height, fill);
+        self.stroke_rect(x, y, width, height, [111, 168, 220]);
+        self.draw_text(
+            x.saturating_add(8),
+            y.saturating_add(6),
+            label,
+            [241, 246, 252],
+            1,
+        );
+    }
+
+    /// Draw a clipped text-entry field; `focused` selects its accent border.
+    pub fn draw_text_field(
+        &mut self,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        text: &[u8],
+        focused: bool,
+    ) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        self.fill_rect(x, y, width, height, [238, 243, 248]);
+        let border = if focused {
+            [64, 196, 178]
+        } else {
+            [112, 132, 154]
+        };
+        self.stroke_rect(x, y, width, height, border);
+        self.draw_text(
+            x.saturating_add(7),
+            y.saturating_add(5),
+            text,
+            [38, 52, 69],
+            1,
+        );
+    }
+
     fn fill_rect_i64(&mut self, x: i64, y: i64, width: i64, height: i64, color: [u8; 3]) {
         if width <= 0 || height <= 0 {
             return;
@@ -336,5 +419,20 @@ mod tests {
         assert_eq!(pixels[17], 0x00ff_ffff);
         assert_eq!(pixels[16], 0x0012_3456);
         assert_eq!(pixels[15 * 17 + 15], 0);
+    }
+
+    #[test]
+    fn draws_window_button_and_focused_text_field_components() {
+        let mut pixels = [0; 80 * 80];
+        let mut canvas = Canvas::new(&mut pixels, 80, 80, 80, PixelFormat::Rgb).unwrap();
+        canvas.draw_window_frame(5, 5, 60, 50, b"Files");
+        canvas.draw_button(12, 34, 52, 24, b"Open", false);
+        canvas.draw_text_field(12, 64, 90, 20, b"Search", true);
+        drop(canvas);
+
+        assert_eq!(pixels[5 * 80 + 5], 0x0056_4332);
+        assert_eq!(pixels[6 * 80 + 6], 0x004c_3726);
+        assert_eq!(pixels[34 * 80 + 12], 0x00dc_a86f);
+        assert_eq!(pixels[64 * 80 + 12], 0x00b2_c440);
     }
 }

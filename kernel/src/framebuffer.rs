@@ -28,18 +28,19 @@ pub unsafe fn render(fb: Framebuffer) -> bool {
 
     let panel_width = width.saturating_sub(48).min(600);
     let panel_height = height.saturating_sub(100).min(300);
-    canvas.fill_rect(24, 76, panel_width, panel_height, [24, 34, 49]);
-    canvas.stroke_rect(24, 76, panel_width, panel_height, [50, 67, 86]);
-    canvas.draw_text(42, 96, b"Framebuffer graphics", [230, 238, 248], 2);
+    canvas.draw_window_frame(24, 76, panel_width, panel_height, b"VibeOS File Manager");
+    canvas.draw_text(42, 112, b"Framebuffer graphics", [230, 238, 248], 2);
     canvas.draw_text(
         42,
-        122,
+        134,
         b"2D primitives and 8x8 bitmap font",
         [155, 177, 199],
         1,
     );
+    canvas.draw_button(42, 158, 118, 30, b"Open terminal", false);
+    canvas.draw_text_field(174, 158, 230, 30, b"Search files", false);
 
-    let tile_y = 158;
+    let tile_y = 204;
     let tile_width = 72;
     for (index, color) in [
         [64, 196, 178],
@@ -51,16 +52,16 @@ pub unsafe fn render(fb: Framebuffer) -> bool {
     .enumerate()
     {
         let x = 42 + index as i32 * 86;
-        canvas.fill_rect(x, tile_y, tile_width, 44, *color);
-        canvas.stroke_rect(x, tile_y, tile_width, 44, [238, 244, 250]);
+        canvas.fill_rect(x, tile_y, tile_width, 34, *color);
+        canvas.stroke_rect(x, tile_y, tile_width, 34, [238, 244, 250]);
     }
 
-    canvas.draw_line(42, 224, 246, 196, [64, 196, 178]);
-    canvas.draw_line(42, 224, 246, 236, [111, 168, 220]);
-    canvas.draw_line(42, 224, 246, 212, [240, 176, 95]);
+    canvas.draw_line(42, 256, 246, 232, [64, 196, 178]);
+    canvas.draw_line(42, 256, 246, 268, [111, 168, 220]);
+    canvas.draw_line(42, 256, 246, 244, [240, 176, 95]);
     canvas.draw_text(
         42,
-        260,
+        294,
         b"Pixels | rectangles | clipped lines | text",
         [192, 205, 220],
         1,
