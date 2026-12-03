@@ -14,9 +14,28 @@ use crate::{interrupts, logger, physical_memory, virtual_memory};
 
 type UserMapping = (u64, u64);
 const PROCESS_CAPACITY: usize = 8;
+const USER_PROCESS_COUNT: usize = 2;
 
 static mut PROCESS_TABLE: ProcessTable<PROCESS_CAPACITY> = ProcessTable::new();
 static mut CURRENT_PROCESS_ID: Option<ProcessId> = None;
+static mut ACTIVE_USER_PROCESSES: *mut UserProcess = ptr::null_mut();
+static mut ACTIVE_USER_PROCESS_COUNT: usize = 0;
+
+struct UserProcess {
+    id: Option<ProcessId>,
+    address_space: Option<virtual_memory::UserAddressSpace>,
+    mappings: Vec<UserMapping>,
+    entry: u64,
+    stack: u64,
+    context: Option<interrupts::UserSyscallFrame>,
+    exit_status: Option<i32>,
+}
+
+pub(crate) enum UserScheduleAction {
+    Switched,
+    Finished,
+    Unmanaged,
+}
 
 /// Load a small in-memory ELF into user pages, enter ring 3, then reclaim its pages.
 pub fn ring3_elf_smoke_test() -> bool {
@@ -24,15 +43,99 @@ pub fn ring3_elf_smoke_test() -> bool {
     run_user_elf(&file)
 }
 
-/// Load and execute one validated ELF image in a private one-shot address space.
+/// Load two copies of one ELF and cooperatively alternate between their user contexts.
 pub fn run_user_elf(file: &[u8]) -> bool {
     let Ok(image) = parse_user_elf(file) else {
         return false;
     };
+    let mut processes = Vec::with_capacity(USER_PROCESS_COUNT);
+    for _ in 0..USER_PROCESS_COUNT {
+        let Some(process) = prepare_user_process(file, &image) else {
+            cleanup_processes(&mut processes);
+            return false;
+        };
+        processes.push(process);
+    }
+
+    for process in &mut processes {
+        // SAFETY: all process records are created serially before user execution begins.
+        let table = unsafe { &mut *ptr::addr_of_mut!(PROCESS_TABLE) };
+        let Ok(id) = table.create(None) else {
+            cleanup_processes(&mut processes);
+            return false;
+        };
+        process.id = Some(id);
+    }
+    // SAFETY: this loader is the sole process-table user on the boot CPU.
+    let first_process = match unsafe { &mut *ptr::addr_of_mut!(PROCESS_TABLE) }.dispatch_next() {
+        Ok(id) => id,
+        Err(error) => {
+            logger::error(format_args!("Initial process dispatch failed: {error:?}"));
+            cleanup_processes(&mut processes);
+            return false;
+        }
+    };
+    let Some(first_index) = processes
+        .iter()
+        .position(|process| process.id == Some(first_process))
+    else {
+        cleanup_processes(&mut processes);
+        return false;
+    };
+    let first_root = process_root(&processes[first_index]);
+    // SAFETY: publish the stable Vec allocation only while the loader is suspended in ring 3.
+    unsafe {
+        ptr::addr_of_mut!(ACTIVE_USER_PROCESSES).write(processes.as_mut_ptr());
+        ptr::addr_of_mut!(ACTIVE_USER_PROCESS_COUNT).write(processes.len());
+        ptr::addr_of_mut!(CURRENT_PROCESS_ID).write(Some(first_process));
+    }
+    // SAFETY: each root retains kernel mappings and has its own validated ELF and stack pages.
+    let Ok(kernel_root) = (unsafe { virtual_memory::activate_root(first_root) }) else {
+        clear_active_processes();
+        cleanup_processes(&mut processes);
+        return false;
+    };
+    logger::info(format_args!(
+        "Private user process scheduler started: processes={}, first_root={first_root:#x}, kernel={kernel_root:#x}",
+        processes.len()
+    ));
+    interrupts::reset_user_syscall_count();
+    // SAFETY: parser and loader installed the first process entry and stack in its private root.
+    unsafe { interrupts::enter_user(processes[first_index].entry, processes[first_index].stack) };
+    // SAFETY: ring-3 execution returned to the kernel and the saved root is valid.
+    if unsafe { virtual_memory::activate_root(kernel_root) }.is_err() {
+        clear_active_processes();
+        return false;
+    }
+    clear_active_processes();
+    let mut all_succeeded = interrupts::user_syscall_count() == USER_PROCESS_COUNT;
+    for process in &mut processes {
+        let process_id = process.id.expect("registered process has an id");
+        let status = match reap_process(process_id) {
+            Ok(status) => status,
+            Err(error) => {
+                logger::error(format_args!("Process reap failed: {error:?}"));
+                None
+            }
+        };
+        process.exit_status = status;
+        logger::info(format_args!(
+            "Process exited: pid={}, status={status:?}",
+            process_id.get()
+        ));
+        all_succeeded &= status == Some(0);
+    }
+    all_succeeded && cleanup_processes(&mut processes)
+}
+
+fn prepare_user_process(
+    file: &[u8],
+    image: &vibeos_kernel::user_elf::UserElfImage,
+) -> Option<UserProcess> {
     // SAFETY: loader runs serialized on the single boot CPU after VM initialization.
     let Ok(mut address_space) = (unsafe { virtual_memory::create_user_address_space() }) else {
         logger::error(format_args!("User address-space creation failed"));
-        return false;
+        return None;
     };
     let root = address_space.root();
     let mut mappings = Vec::with_capacity(MAX_LOAD_PAGES + 1);
@@ -41,66 +144,48 @@ pub fn run_user_elf(file: &[u8]) -> bool {
         let segment_end = segment.virtual_address + segment.memory_size as u64;
         let mut page_address = segment.virtual_address & !(PAGE_SIZE - 1);
         while page_address < segment_end {
-            // SAFETY: this early single-core path serializes frame allocation.
             let frame = match unsafe { physical_memory::allocate_frame() } {
                 Ok(frame) => frame,
                 Err(_) => {
                     logger::error(format_args!("User ELF frame allocation failed"));
                     reclaim_mappings(root, &mut mappings);
-                    // SAFETY: the new root was never activated on this failure path.
                     let _ = unsafe { virtual_memory::destroy_user_address_space(address_space) };
-                    return false;
+                    return None;
                 }
             };
+            // SAFETY: the allocator returned an exclusively owned, identity-mapped frame.
             let page =
                 unsafe { core::slice::from_raw_parts_mut(frame as *mut u8, PAGE_SIZE as usize) };
-            if fill_load_page(file, segment, page_address, page).is_err() {
-                logger::error(format_args!("User ELF page population failed"));
-                // SAFETY: the frame is exclusively owned and remains unmapped.
+            if fill_load_page(file, segment, page_address, page).is_err()
+                || unsafe {
+                    virtual_memory::map_user_page_in_space(
+                        &mut address_space,
+                        page_address,
+                        frame,
+                        segment.flags & 0x2 != 0,
+                    )
+                }
+                .is_err()
+            {
                 let _ = unsafe { physical_memory::free_frame(frame) };
                 reclaim_mappings(root, &mut mappings);
-                // SAFETY: the new root was never activated on this failure path.
                 let _ = unsafe { virtual_memory::destroy_user_address_space(address_space) };
-                return false;
-            }
-            // SAFETY: ELF validation bounded and separated this user VA; the frame is owned.
-            if let Err(error) = unsafe {
-                virtual_memory::map_user_page_in_space(
-                    &mut address_space,
-                    page_address,
-                    frame,
-                    segment.flags & 0x2 != 0,
-                )
-            } {
-                logger::error(format_args!(
-                    "User ELF page mapping failed at {page_address:#x}: {error:?}"
-                ));
-                // SAFETY: failed map did not publish the requested leaf.
-                let _ = unsafe { physical_memory::free_frame(frame) };
-                reclaim_mappings(root, &mut mappings);
-                // SAFETY: the new root was never activated on this failure path.
-                let _ = unsafe { virtual_memory::destroy_user_address_space(address_space) };
-                return false;
+                return None;
             }
             mappings.push((page_address, frame));
             page_address += PAGE_SIZE;
         }
     }
 
-    // SAFETY: allocate and clear a dedicated stack frame for this one-shot process.
     let stack_frame = match unsafe { physical_memory::allocate_frame() } {
         Ok(frame) => frame,
         Err(_) => {
-            logger::error(format_args!("User stack allocation failed"));
             reclaim_mappings(root, &mut mappings);
-            // SAFETY: the new root was never activated on this failure path.
             let _ = unsafe { virtual_memory::destroy_user_address_space(address_space) };
-            return false;
+            return None;
         }
     };
-    // SAFETY: stack_frame is a newly allocated, writable 4 KiB frame.
-    unsafe { core::ptr::write_bytes(stack_frame as *mut u8, 0, PAGE_SIZE as usize) };
-    // SAFETY: the ELF image range excludes the reserved initial stack page.
+    unsafe { ptr::write_bytes(stack_frame as *mut u8, 0, PAGE_SIZE as usize) };
     if unsafe {
         virtual_memory::map_user_page_in_space(
             &mut address_space,
@@ -111,103 +196,141 @@ pub fn run_user_elf(file: &[u8]) -> bool {
     }
     .is_err()
     {
-        logger::error(format_args!("User stack mapping failed"));
-        // SAFETY: failed mapping leaves this new stack frame unreachable.
         let _ = unsafe { physical_memory::free_frame(stack_frame) };
         reclaim_mappings(root, &mut mappings);
-        // SAFETY: the new root was never activated on this failure path.
         let _ = unsafe { virtual_memory::destroy_user_address_space(address_space) };
-        return false;
+        return None;
     }
     mappings.push((USER_STACK_PAGE, stack_frame));
-
-    // SAFETY: private root retains the kernel's supervisor mappings and adds only
-    // the validated user ELF and dedicated stack pages.
-    let Ok(kernel_root) = (unsafe { virtual_memory::activate_root(root) }) else {
-        logger::error(format_args!("User address-space activation failed"));
-        reclaim_mappings(root, &mut mappings);
-        // SAFETY: activation failed before changing CR3.
-        let _ = unsafe { virtual_memory::destroy_user_address_space(address_space) };
-        return false;
-    };
-    if unsafe { virtual_memory::current_root() }
-        .is_ok_and(|active| active & 0x000f_ffff_ffff_f000 == root)
-    {
-        logger::info(format_args!(
-            "Private user address space activated: root={root:#x}, kernel={kernel_root:#x}"
-        ));
-    }
-    let process_id = match begin_process() {
-        Ok(id) => id,
-        Err(error) => {
-            logger::error(format_args!("Process creation failed: {error:?}"));
-            // SAFETY: user root is active but no user code has entered it yet.
-            let _ = unsafe { virtual_memory::activate_root(kernel_root) };
-            reclaim_mappings(root, &mut mappings);
-            // SAFETY: root is now inactive and its user mappings are reclaimed.
-            let _ = unsafe { virtual_memory::destroy_user_address_space(address_space) };
-            return false;
-        }
-    };
-    interrupts::reset_user_syscall_count();
-    // SAFETY: parser and loader installed the entry and stack as user-accessible pages.
-    unsafe { interrupts::enter_user(image.entry, USER_STACK_TOP) };
-    let exited = interrupts::user_syscall_count() == 1;
-    // SAFETY: ring-3 execution returned to the kernel and the saved root is valid.
-    if unsafe { virtual_memory::activate_root(kernel_root) }.is_err() {
-        return false;
-    }
-    let exit_status = match reap_process(process_id) {
-        Ok(status) => status,
-        Err(error) => {
-            logger::error(format_args!("Process reap failed: {error:?}"));
-            None
-        }
-    };
-    if let Some(status) = exit_status {
-        logger::info(format_args!(
-            "Process exited: pid={}, status={status}",
-            process_id.get()
-        ));
-    }
-    reclaim_mappings(root, &mut mappings);
-    // SAFETY: this root is now inactive and all image/stack frames were unmapped.
-    let destroyed = unsafe { virtual_memory::destroy_user_address_space(address_space) }.is_ok();
-    exited && exit_status == Some(0) && destroyed
+    Some(UserProcess {
+        id: None,
+        address_space: Some(address_space),
+        mappings,
+        entry: image.entry,
+        stack: USER_STACK_TOP,
+        context: Some(interrupts::initial_user_syscall_frame(
+            image.entry,
+            USER_STACK_TOP,
+        )),
+        exit_status: None,
+    })
 }
 
-fn begin_process() -> Result<ProcessId, ProcessError> {
-    // SAFETY: single-core kernel code is the only creator; syscall exit runs with IF clear.
+pub(crate) fn yield_user_process(frame: &mut interrupts::UserSyscallFrame) -> bool {
+    let Some(current) = (unsafe { ptr::addr_of!(CURRENT_PROCESS_ID).read() }) else {
+        return false;
+    };
+    let Some(process) = active_process_mut(current) else {
+        return false;
+    };
+    process.context = Some(*frame);
+    // SAFETY: syscall entry serializes ProcessTable access with interrupts disabled.
+    let Ok(next) = unsafe { &mut *ptr::addr_of_mut!(PROCESS_TABLE) }.yield_current() else {
+        return false;
+    };
+    switch_to_process(next, frame)
+}
+
+pub(crate) fn exit_or_schedule_user_process(
+    status: i32,
+    frame: &mut interrupts::UserSyscallFrame,
+) -> UserScheduleAction {
+    let Some(current) = (unsafe { ptr::addr_of!(CURRENT_PROCESS_ID).read() }) else {
+        return UserScheduleAction::Unmanaged;
+    };
+    let Some(process) = active_process_mut(current) else {
+        return UserScheduleAction::Unmanaged;
+    };
+    process.exit_status = Some(status);
+    // SAFETY: syscall entry serializes ProcessTable access with interrupts disabled.
     let table = unsafe { &mut *ptr::addr_of_mut!(PROCESS_TABLE) };
-    let id = table.create(None)?;
-    if let Err(error) = table.mark_running(id) {
-        let _ = table.wait(None, id);
-        return Err(error);
+    if table.exit_current(status).is_err() {
+        return UserScheduleAction::Finished;
     }
-    // SAFETY: process lifecycle calls are serialized on the boot CPU.
-    unsafe { ptr::addr_of_mut!(CURRENT_PROCESS_ID).write(Some(id)) };
-    Ok(id)
+    match table.dispatch_next() {
+        Ok(next) if switch_to_process(next, frame) => UserScheduleAction::Switched,
+        Ok(_) | Err(_) => {
+            // SAFETY: no user process remains current after the last exit.
+            unsafe { ptr::addr_of_mut!(CURRENT_PROCESS_ID).write(None) };
+            UserScheduleAction::Finished
+        }
+    }
 }
 
-/// Record the signed status supplied in the exit syscall's RDI register.
-pub fn record_current_process_exit(status: i32) -> bool {
-    // SAFETY: only the active user process exits, through an interrupt gate with IF clear.
-    let current = unsafe { ptr::addr_of!(CURRENT_PROCESS_ID).read() };
-    let Some(id) = current else {
+fn switch_to_process(id: ProcessId, frame: &mut interrupts::UserSyscallFrame) -> bool {
+    let Some(process) = active_process_mut(id) else {
         return false;
     };
-    // SAFETY: syscall dispatch is serialized and this table is not accessed by IRQ handlers.
-    unsafe { &mut *ptr::addr_of_mut!(PROCESS_TABLE) }
-        .exit(id, status)
-        .is_ok()
+    let Some(context) = process.context.take() else {
+        return false;
+    };
+    let root = process_root(process);
+    // SAFETY: every process root contains supervisor kernel mappings and a private user image.
+    if unsafe { virtual_memory::activate_root(root) }.is_err() {
+        return false;
+    }
+    *frame = context;
+    frame.rax = 0;
+    // SAFETY: syscall dispatch is the only writer while a user process is active.
+    unsafe { ptr::addr_of_mut!(CURRENT_PROCESS_ID).write(Some(id)) };
+    logger::info(format_args!(
+        "User process scheduled: pid={}, cr3={root:#x}",
+        id.get()
+    ));
+    true
+}
+
+fn active_process_mut(id: ProcessId) -> Option<&'static mut UserProcess> {
+    // SAFETY: the active vector is published before ring-3 entry and remains stable
+    // until the last process exits back to the loader; syscall dispatch is serialized.
+    let (pointer, length) = unsafe {
+        (
+            ptr::addr_of!(ACTIVE_USER_PROCESSES).read(),
+            ptr::addr_of!(ACTIVE_USER_PROCESS_COUNT).read(),
+        )
+    };
+    if pointer.is_null() {
+        return None;
+    }
+    // SAFETY: pointer and length describe the live Vec allocation established by run_user_elf.
+    unsafe { core::slice::from_raw_parts_mut(pointer, length) }
+        .iter_mut()
+        .find(|process| process.id == Some(id))
+}
+
+fn process_root(process: &UserProcess) -> u64 {
+    process
+        .address_space
+        .as_ref()
+        .expect("live user process has an address space")
+        .root()
+}
+
+fn clear_active_processes() {
+    // SAFETY: called only after returning to the kernel loader and before Vec drop.
+    unsafe {
+        ptr::addr_of_mut!(ACTIVE_USER_PROCESSES).write(ptr::null_mut());
+        ptr::addr_of_mut!(ACTIVE_USER_PROCESS_COUNT).write(0);
+        ptr::addr_of_mut!(CURRENT_PROCESS_ID).write(None);
+    }
 }
 
 fn reap_process(id: ProcessId) -> Result<Option<i32>, ProcessError> {
     // SAFETY: one process runs at a time on this single-core smoke path.
-    let result = unsafe { &mut *ptr::addr_of_mut!(PROCESS_TABLE) }.wait(None, id);
-    // SAFETY: process execution has returned to the kernel caller.
-    unsafe { ptr::addr_of_mut!(CURRENT_PROCESS_ID).write(None) };
-    result
+    unsafe { &mut *ptr::addr_of_mut!(PROCESS_TABLE) }.wait(None, id)
+}
+
+fn cleanup_processes(processes: &mut [UserProcess]) -> bool {
+    let mut cleaned = true;
+    for process in processes.iter_mut() {
+        if let Some(root) = process.address_space.as_ref().map(|space| space.root()) {
+            let address_space = process.address_space.take().expect("root was present");
+            reclaim_mappings(root, &mut process.mappings);
+            // SAFETY: process root is inactive and owned data frames were unmapped above.
+            cleaned &= unsafe { virtual_memory::destroy_user_address_space(address_space) }.is_ok();
+        }
+    }
+    cleaned
 }
 
 fn reclaim_mappings(root: u64, mappings: &mut Vec<UserMapping>) {
