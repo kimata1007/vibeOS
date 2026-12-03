@@ -639,6 +639,70 @@ impl<'a> Fat16<'a> {
         }
     }
 
+    fn find_entry_slot(
+        &mut self,
+        directory: &FatDirectory,
+        short_name: &[u8; 11],
+    ) -> Result<Option<(DirectorySlot, FatDirectoryEntry)>, Fat16Error> {
+        let mut sector = [0u8; 512];
+        match *directory {
+            FatDirectory::Root => {
+                for index in 0..self.volume.root_directory_sectors {
+                    let lba = self.volume.root_directory_lba() + index as u64;
+                    self.device
+                        .read_blocks(lba, &mut sector)
+                        .map_err(Fat16Error::Device)?;
+                    if let Some(found) = find_entry_in_sector(&sector, lba, short_name) {
+                        return Ok(Some(found));
+                    }
+                    if sector.as_chunks::<32>().0.iter().any(|entry| entry[0] == 0) {
+                        return Ok(None);
+                    }
+                }
+                Ok(None)
+            }
+            FatDirectory::Cluster(mut current) => {
+                let mut slow = Some(current);
+                let mut fast = Some(current);
+                for _ in 0..self.volume.cluster_count {
+                    let base = self.cluster_lba(current)?;
+                    for index in 0..self.volume.sectors_per_cluster {
+                        let lba = base + index as u64;
+                        self.device
+                            .read_blocks(lba, &mut sector)
+                            .map_err(Fat16Error::Device)?;
+                        if let Some(found) = find_entry_in_sector(&sector, lba, short_name) {
+                            return Ok(Some(found));
+                        }
+                        if sector.as_chunks::<32>().0.iter().any(|entry| entry[0] == 0) {
+                            return Ok(None);
+                        }
+                    }
+                    let Some(next) = self.next_cluster(current)? else {
+                        return Ok(None);
+                    };
+                    current = next;
+                    slow = match slow {
+                        Some(cluster) => self.next_cluster(cluster)?,
+                        None => None,
+                    };
+                    fast = match fast {
+                        Some(cluster) => self.next_cluster(cluster)?,
+                        None => None,
+                    };
+                    fast = match fast {
+                        Some(cluster) => self.next_cluster(cluster)?,
+                        None => None,
+                    };
+                    if slow.is_some() && slow == fast {
+                        return Err(Fat16Error::InvalidClusterChain);
+                    }
+                }
+                Err(Fat16Error::InvalidClusterChain)
+            }
+        }
+    }
+
     fn cluster_lba(&self, cluster: u16) -> Result<u64, Fat16Error> {
         if cluster < 2 || cluster as u32 >= self.volume.cluster_count + 2 {
             return Err(Fat16Error::InvalidClusterChain);
@@ -799,6 +863,91 @@ impl Fat16<'_> {
         self.write_cluster_data(cluster, &entries)?;
         self.write_fat_entry(cluster, 0xfff8)?;
         self.write_directory_entry(slot, name, 0x10, cluster, 0)
+    }
+
+    /// Delete a regular file and release its FAT16 cluster chain.
+    ///
+    /// The directory entry is marked deleted before its clusters are freed, so
+    /// an I/O error during FAT updates can leak space but cannot leave a live
+    /// file entry pointing at clusters that have already been reallocated.
+    pub fn delete_file(&mut self, path: &[[u8; 11]]) -> Result<(), Fat16Error> {
+        if path.is_empty() || path.iter().any(|name| !valid_short_name(name)) {
+            return Err(Fat16Error::InvalidPath);
+        }
+        let mut parent = FatDirectory::Root;
+        for name in &path[..path.len() - 1] {
+            let entry = self
+                .find_entry(&parent, name)?
+                .ok_or(Fat16Error::NotFound)?;
+            if entry.attributes & 0x10 == 0 {
+                return Err(Fat16Error::NotDirectory);
+            }
+            parent = FatDirectory::Cluster(entry.first_cluster);
+        }
+        let (slot, entry) = self
+            .find_entry_slot(&parent, &path[path.len() - 1])?
+            .ok_or(Fat16Error::NotFound)?;
+        if entry.attributes & 0x10 != 0 {
+            return Err(Fat16Error::IsDirectory);
+        }
+
+        let mut cluster_count = 0u32;
+        if entry.first_cluster != 0 {
+            let mut current = entry.first_cluster;
+            let mut slow = Some(current);
+            let mut fast = Some(current);
+            loop {
+                self.cluster_lba(current)?;
+                cluster_count += 1;
+                if cluster_count > self.volume.cluster_count {
+                    return Err(Fat16Error::InvalidClusterChain);
+                }
+                let Some(next) = self.next_cluster(current)? else {
+                    break;
+                };
+                current = next;
+                slow = match slow {
+                    Some(cluster) => self.next_cluster(cluster)?,
+                    None => None,
+                };
+                fast = match fast {
+                    Some(cluster) => self.next_cluster(cluster)?,
+                    None => None,
+                };
+                fast = match fast {
+                    Some(cluster) => self.next_cluster(cluster)?,
+                    None => None,
+                };
+                if slow.is_some() && slow == fast {
+                    return Err(Fat16Error::InvalidClusterChain);
+                }
+            }
+        } else if entry.file_size != 0 {
+            return Err(Fat16Error::InvalidClusterChain);
+        }
+
+        self.mark_directory_entry_deleted(slot)?;
+        let mut current = entry.first_cluster;
+        while current != 0 {
+            let next = self.next_cluster(current)?;
+            self.write_fat_entry(current, 0)?;
+            match next {
+                Some(cluster) => current = cluster,
+                None => break,
+            }
+        }
+        Ok(())
+    }
+
+    fn mark_directory_entry_deleted(&mut self, slot: DirectorySlot) -> Result<(), Fat16Error> {
+        let mut sector = [0u8; 512];
+        self.device
+            .read_blocks(slot.lba, &mut sector)
+            .map_err(Fat16Error::Device)?;
+        sector[slot.offset] = 0xe5;
+        self.device
+            .write_blocks(slot.lba, &sector)
+            .map_err(Fat16Error::Device)
     }
 
     fn write_directory_entry(
@@ -1026,6 +1175,30 @@ fn find_short_name(sector: &[u8; 512], name: &[u8; 11]) -> Option<Option<FatDire
             && &entry.short_name == name
         {
             return Some(Some(entry));
+        }
+    }
+    None
+}
+
+fn find_entry_in_sector(
+    sector: &[u8; 512],
+    lba: u64,
+    name: &[u8; 11],
+) -> Option<(DirectorySlot, FatDirectoryEntry)> {
+    for (index, raw) in sector.as_chunks::<32>().0.iter().enumerate() {
+        if raw[0] == 0 {
+            return None;
+        }
+        if let Some(entry) = parse_fat_directory_entry(raw)
+            && &entry.short_name == name
+        {
+            return Some((
+                DirectorySlot {
+                    lba,
+                    offset: index * 32,
+                },
+                entry,
+            ));
         }
     }
     None
@@ -1511,6 +1684,74 @@ mod tests {
         let mut readback = [0u8; 6];
         assert_eq!(filesystem.read_file(&file_path, &mut readback), Ok(6));
         assert_eq!(&readback, b"nested");
+    }
+
+    #[test]
+    fn fat16_deletes_file_and_releases_its_cluster_chain() {
+        let mut disk = SparseDisk::make_fat16();
+        let mut filesystem = Fat16::mount(&mut disk).unwrap();
+        let path = [*b"DIR        ", *b"TEST    TXT"];
+        assert_eq!(filesystem.delete_file(&path), Ok(()));
+        assert_eq!(
+            filesystem.read_file(&path, &mut [0u8; 600]),
+            Err(Fat16Error::NotFound)
+        );
+
+        let replacement = [*b"REUSED  BIN"];
+        let contents = [b'R'; 1024];
+        assert_eq!(filesystem.create_file(&replacement, &contents), Ok(()));
+        let mut readback = [0u8; 1024];
+        assert_eq!(filesystem.read_file(&replacement, &mut readback), Ok(1024));
+        assert_eq!(readback, contents);
+
+        let empty = [*b"EMPTY      "];
+        assert_eq!(filesystem.create_file(&empty, b""), Ok(()));
+        assert_eq!(filesystem.delete_file(&empty), Ok(()));
+        assert_eq!(
+            filesystem.read_file(&empty, &mut []),
+            Err(Fat16Error::NotFound)
+        );
+    }
+
+    #[test]
+    fn fat16_delete_file_rejects_directories_and_missing_paths() {
+        let mut disk = SparseDisk::make_fat16();
+        let mut filesystem = Fat16::mount(&mut disk).unwrap();
+        assert_eq!(
+            filesystem.delete_file(&[*b"DIR        "]),
+            Err(Fat16Error::IsDirectory)
+        );
+        assert_eq!(
+            filesystem.delete_file(&[*b"MISSING TXT"]),
+            Err(Fat16Error::NotFound)
+        );
+        assert_eq!(
+            filesystem.delete_file(&[*b"BAD/NAME   "]),
+            Err(Fat16Error::InvalidPath)
+        );
+    }
+
+    #[test]
+    fn fat16_delete_rejects_a_cyclic_chain_before_unlinking() {
+        let mut disk = SparseDisk::make_fat16();
+        disk.sectors
+            .iter_mut()
+            .find(|(lba, _)| *lba == 2)
+            .unwrap()
+            .1[10..12]
+            .copy_from_slice(&5u16.to_le_bytes());
+        let mut filesystem = Fat16::mount(&mut disk).unwrap();
+        let path = [*b"DIR        ", *b"TEST    TXT"];
+        assert_eq!(
+            filesystem.delete_file(&path),
+            Err(Fat16Error::InvalidClusterChain)
+        );
+        assert!(
+            filesystem
+                .find_entry(&super::FatDirectory::Cluster(4), b"TEST    TXT")
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[test]
