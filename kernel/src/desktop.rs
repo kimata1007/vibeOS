@@ -22,6 +22,7 @@ const UP_BUTTON_RECT: Rect = Rect::new(500, 108, 76, 24);
 const VIEWER_LINE_WIDTH: usize = 40;
 const VIEWER_LINE_CAPACITY: usize = 16;
 const VIEWER_VISIBLE_LINES: usize = 11;
+const VIEWER_CONTENT_CAPACITY: usize = VIEWER_LINE_WIDTH * VIEWER_LINE_CAPACITY;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DesktopFileEntry {
@@ -94,6 +95,10 @@ pub enum DesktopAction {
     FileRequested,
     ViewerClosed,
     ViewerScrolled,
+    EditorStarted,
+    EditorStopped,
+    EditorChanged,
+    SaveRequested,
     WindowClosed,
 }
 
@@ -168,10 +173,15 @@ pub struct DesktopState {
     file_request: Option<DesktopFileEntry>,
     viewer_title: [u8; 13],
     viewer_title_len: usize,
+    viewer_file_name: [u8; 11],
+    viewer_contents: [u8; VIEWER_CONTENT_CAPACITY],
+    viewer_contents_len: usize,
     viewer_lines: [[u8; VIEWER_LINE_WIDTH]; VIEWER_LINE_CAPACITY],
     viewer_line_lengths: [usize; VIEWER_LINE_CAPACITY],
     viewer_line_count: usize,
     viewer_scroll: usize,
+    editor_open: bool,
+    editor_cursor: usize,
 }
 
 impl DesktopState {
@@ -211,10 +221,15 @@ impl DesktopState {
             file_request: None,
             viewer_title: [0; 13],
             viewer_title_len: 0,
+            viewer_file_name: [0; 11],
+            viewer_contents: [0; VIEWER_CONTENT_CAPACITY],
+            viewer_contents_len: 0,
             viewer_lines: [[0; VIEWER_LINE_WIDTH]; VIEWER_LINE_CAPACITY],
             viewer_line_lengths: [0; VIEWER_LINE_CAPACITY],
             viewer_line_count: 0,
             viewer_scroll: 0,
+            editor_open: false,
+            editor_cursor: 0,
         }
     }
 
@@ -238,6 +253,27 @@ impl DesktopState {
         self.viewer_open
     }
 
+    pub const fn editor_open(&self) -> bool {
+        self.editor_open
+    }
+
+    pub const fn viewer_file_name(&self) -> [u8; 11] {
+        self.viewer_file_name
+    }
+
+    pub fn editor_contents(&self) -> &[u8] {
+        &self.viewer_contents[..self.viewer_contents_len]
+    }
+
+    pub fn editor_cursor_position(&self) -> Option<(usize, usize)> {
+        if !self.editor_open {
+            return None;
+        }
+        let (line, column) = self.editor_line_column();
+        (line >= self.viewer_scroll && line < self.viewer_scroll + VIEWER_VISIBLE_LINES)
+            .then_some((line - self.viewer_scroll, column))
+    }
+
     pub fn viewer_title(&self) -> &[u8] {
         &self.viewer_title[..self.viewer_title_len]
     }
@@ -254,44 +290,26 @@ impl DesktopState {
         self.file_request.take()
     }
 
-    /// Store bounded printable text for the built-in read-only viewer.
+    /// Store bounded printable text for the built-in viewer and editor.
     pub fn set_file_viewer(&mut self, entry: DesktopFileEntry, contents: &[u8]) -> bool {
-        let mut lines = [[0u8; VIEWER_LINE_WIDTH]; VIEWER_LINE_CAPACITY];
-        let mut lengths = [0usize; VIEWER_LINE_CAPACITY];
-        let mut line_count = 1usize;
-        for &byte in contents {
-            if byte == b'\r' {
-                continue;
-            }
-            if byte == b'\n' {
-                if line_count == VIEWER_LINE_CAPACITY {
-                    return false;
-                }
-                line_count += 1;
-                continue;
-            }
-            if !(byte == b'\t' || (b' '..=b'~').contains(&byte)) {
-                return false;
-            }
-            if lengths[line_count - 1] == VIEWER_LINE_WIDTH {
-                if line_count == VIEWER_LINE_CAPACITY {
-                    return false;
-                }
-                line_count += 1;
-            }
-            let line_index = line_count - 1;
-            lines[line_index][lengths[line_index]] = if byte == b'\t' { b' ' } else { byte };
-            lengths[line_index] += 1;
-        }
+        let Some((lines, lengths, line_count)) = parse_viewer_lines(contents) else {
+            return false;
+        };
         let mut title = [0; 13];
         let title_len = entry.format_name(&mut title).len();
         self.viewer_title = title;
         self.viewer_title_len = title_len;
+        self.viewer_file_name = entry.short_name;
+        self.viewer_contents.fill(0);
+        self.viewer_contents[..contents.len()].copy_from_slice(contents);
+        self.viewer_contents_len = contents.len();
         self.viewer_lines = lines;
         self.viewer_line_lengths = lengths;
         self.viewer_line_count = line_count;
         self.viewer_scroll = 0;
         self.viewer_open = true;
+        self.editor_open = false;
+        self.editor_cursor = contents.len();
         self.terminal_open = false;
         true
     }
@@ -379,10 +397,19 @@ impl DesktopState {
             return DesktopAction::None;
         }
         if self.viewer_open {
+            if self.editor_open {
+                return self.handle_editor_key(key);
+            }
             match key.code {
                 0x01 => {
                     self.viewer_open = false;
                     return DesktopAction::ViewerClosed;
+                }
+                0x3c => {
+                    self.editor_open = true;
+                    self.editor_cursor = self.viewer_contents_len;
+                    self.keep_editor_cursor_visible();
+                    return DesktopAction::EditorStarted;
                 }
                 0x48 if self.viewer_scroll != 0 => {
                     self.viewer_scroll -= 1;
@@ -421,6 +448,116 @@ impl DesktopState {
         self.search[self.search_len] = byte;
         self.search_len += 1;
         DesktopAction::SearchChanged
+    }
+
+    fn handle_editor_key(&mut self, key: crate::KeyEvent) -> DesktopAction {
+        match key.code {
+            0x01 => {
+                self.editor_open = false;
+                DesktopAction::EditorStopped
+            }
+            0x3f => DesktopAction::SaveRequested,
+            0x0e => {
+                if self.editor_cursor == 0 {
+                    return DesktopAction::None;
+                }
+                let mut candidate = [0u8; VIEWER_CONTENT_CAPACITY];
+                let new_len = self.viewer_contents_len - 1;
+                candidate[..self.editor_cursor - 1]
+                    .copy_from_slice(&self.viewer_contents[..self.editor_cursor - 1]);
+                candidate[self.editor_cursor - 1..new_len].copy_from_slice(
+                    &self.viewer_contents[self.editor_cursor..self.viewer_contents_len],
+                );
+                if self.replace_editor_contents(&candidate[..new_len]) {
+                    self.editor_cursor -= 1;
+                    self.keep_editor_cursor_visible();
+                    DesktopAction::EditorChanged
+                } else {
+                    DesktopAction::None
+                }
+            }
+            0x4b if self.editor_cursor != 0 => {
+                self.editor_cursor -= 1;
+                self.keep_editor_cursor_visible();
+                DesktopAction::EditorChanged
+            }
+            0x4d if self.editor_cursor < self.viewer_contents_len => {
+                self.editor_cursor += 1;
+                self.keep_editor_cursor_visible();
+                DesktopAction::EditorChanged
+            }
+            0x1c => self.insert_editor_byte(b'\n'),
+            _ => match key.ascii {
+                Some(byte @ b' '..=b'~') => self.insert_editor_byte(byte),
+                _ => DesktopAction::None,
+            },
+        }
+    }
+
+    fn insert_editor_byte(&mut self, byte: u8) -> DesktopAction {
+        if self.viewer_contents_len == VIEWER_CONTENT_CAPACITY {
+            return DesktopAction::None;
+        }
+        let mut candidate = [0u8; VIEWER_CONTENT_CAPACITY];
+        candidate[..self.editor_cursor]
+            .copy_from_slice(&self.viewer_contents[..self.editor_cursor]);
+        candidate[self.editor_cursor] = byte;
+        let tail_length = self.viewer_contents_len - self.editor_cursor;
+        candidate[self.editor_cursor + 1..self.editor_cursor + 1 + tail_length]
+            .copy_from_slice(&self.viewer_contents[self.editor_cursor..self.viewer_contents_len]);
+        if self.replace_editor_contents(&candidate[..self.viewer_contents_len + 1]) {
+            self.editor_cursor += 1;
+            self.keep_editor_cursor_visible();
+            DesktopAction::EditorChanged
+        } else {
+            DesktopAction::None
+        }
+    }
+
+    fn replace_editor_contents(&mut self, contents: &[u8]) -> bool {
+        let Some((lines, lengths, line_count)) = parse_viewer_lines(contents) else {
+            return false;
+        };
+        self.viewer_contents.fill(0);
+        self.viewer_contents[..contents.len()].copy_from_slice(contents);
+        self.viewer_contents_len = contents.len();
+        self.viewer_lines = lines;
+        self.viewer_line_lengths = lengths;
+        self.viewer_line_count = line_count;
+        self.viewer_scroll = self
+            .viewer_scroll
+            .min(line_count.saturating_sub(VIEWER_VISIBLE_LINES));
+        true
+    }
+
+    fn editor_line_column(&self) -> (usize, usize) {
+        let mut line = 0;
+        let mut column = 0;
+        for &byte in &self.viewer_contents[..self.editor_cursor] {
+            if byte == b'\r' {
+                continue;
+            }
+            if byte == b'\n' {
+                line += 1;
+                column = 0;
+            } else {
+                if column == VIEWER_LINE_WIDTH {
+                    line += 1;
+                    column = 0;
+                }
+                column += 1;
+            }
+        }
+        (line, column)
+    }
+
+    fn keep_editor_cursor_visible(&mut self) {
+        let (line, _) = self.editor_line_column();
+        if line < self.viewer_scroll {
+            self.viewer_scroll = line;
+        } else if line >= self.viewer_scroll + VIEWER_VISIBLE_LINES {
+            self.viewer_scroll = line + 1 - VIEWER_VISIBLE_LINES;
+        }
     }
 
     fn handle_terminal_key(&mut self, key: crate::KeyEvent) -> DesktopAction {
@@ -653,9 +790,51 @@ impl DesktopState {
     }
 }
 
+fn parse_viewer_lines(
+    contents: &[u8],
+) -> Option<(
+    [[u8; VIEWER_LINE_WIDTH]; VIEWER_LINE_CAPACITY],
+    [usize; VIEWER_LINE_CAPACITY],
+    usize,
+)> {
+    if contents.len() > VIEWER_CONTENT_CAPACITY {
+        return None;
+    }
+    let mut lines = [[0u8; VIEWER_LINE_WIDTH]; VIEWER_LINE_CAPACITY];
+    let mut lengths = [0usize; VIEWER_LINE_CAPACITY];
+    let mut line_count = 1usize;
+    for &byte in contents {
+        if byte == b'\r' {
+            continue;
+        }
+        if byte == b'\n' {
+            if line_count == VIEWER_LINE_CAPACITY {
+                return None;
+            }
+            line_count += 1;
+            continue;
+        }
+        if !(byte == b'\t' || (b' '..=b'~').contains(&byte)) {
+            return None;
+        }
+        if lengths[line_count - 1] == VIEWER_LINE_WIDTH {
+            if line_count == VIEWER_LINE_CAPACITY {
+                return None;
+            }
+            line_count += 1;
+        }
+        let line_index = line_count - 1;
+        lines[line_index][lengths[line_index]] = if byte == b'\t' { b' ' } else { byte };
+        lengths[line_index] += 1;
+    }
+    Some((lines, lengths, line_count))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{DesktopAction, DesktopFileEntry, DesktopState, FILE_ENTRY_CAPACITY};
+    use super::{
+        DesktopAction, DesktopFileEntry, DesktopState, FILE_ENTRY_CAPACITY, VIEWER_CONTENT_CAPACITY,
+    };
     use crate::{KeyEvent, MousePacket, input::InputEvent};
 
     fn mouse(buttons: u8, delta_x: i16, delta_y: i16) -> InputEvent {
@@ -959,6 +1138,62 @@ mod tests {
         assert!(!desktop.set_file_viewer(file, too_many_lines));
         assert!(desktop.viewer_open());
         assert_eq!(desktop.viewer_line(0), Some(b"line 01".as_slice()));
+    }
+
+    #[test]
+    fn text_editor_edits_bounded_ascii_and_requests_save() {
+        let mut desktop = DesktopState::new(1280, 800);
+        let file = DesktopFileEntry {
+            short_name: *b"README  TXT",
+            attributes: 0x20,
+            size: 4,
+        };
+        assert!(desktop.set_file_viewer(file, b"read"));
+        assert_eq!(
+            desktop.handle_event(key(0x3c, true, None)),
+            DesktopAction::EditorStarted
+        );
+        assert!(desktop.editor_open());
+        assert_eq!(desktop.editor_cursor_position(), Some((0, 4)));
+        desktop.handle_event(key(0x4b, true, None));
+        assert_eq!(
+            desktop.handle_event(key(0x2d, true, Some(b'a'))),
+            DesktopAction::EditorChanged
+        );
+        assert_eq!(desktop.editor_contents(), b"reaad");
+        desktop.handle_event(key(0x1c, true, None));
+        for byte in b"done" {
+            desktop.handle_event(key(0x20, true, Some(*byte)));
+        }
+        assert_eq!(desktop.editor_contents(), b"reaa\ndoned");
+        assert_eq!(desktop.editor_cursor_position(), Some((1, 4)));
+        assert_eq!(
+            desktop.handle_event(key(0x3f, true, None)),
+            DesktopAction::SaveRequested
+        );
+        assert_eq!(
+            desktop.handle_event(key(0x01, true, None)),
+            DesktopAction::EditorStopped
+        );
+        assert!(desktop.viewer_open());
+        assert!(!desktop.editor_open());
+    }
+
+    #[test]
+    fn text_editor_rejects_contents_beyond_the_fixed_buffer() {
+        let mut desktop = DesktopState::new(1280, 800);
+        let file = DesktopFileEntry {
+            short_name: *b"README  TXT",
+            attributes: 0x20,
+            size: 0,
+        };
+        assert!(desktop.set_file_viewer(file, &[b'a'; VIEWER_CONTENT_CAPACITY]));
+        desktop.handle_event(key(0x3c, true, None));
+        assert_eq!(
+            desktop.handle_event(key(0x2d, true, Some(b'b'))),
+            DesktopAction::None
+        );
+        assert_eq!(desktop.editor_contents().len(), VIEWER_CONTENT_CAPACITY);
     }
 
     #[test]
