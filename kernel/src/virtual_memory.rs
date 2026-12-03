@@ -1,4 +1,5 @@
 //! Minimal low-half identity page tables for the current 4 GiB QEMU target.
+use alloc::vec::Vec;
 use core::{
     arch::asm,
     mem::size_of,
@@ -29,6 +30,18 @@ pub enum VirtualMemoryError {
     InvalidPageTable,
     InvalidUserRange,
     PhysicalMemory(PhysicalMemoryError),
+}
+
+/// Page-table pages privately owned by one user address space.
+pub struct UserAddressSpace {
+    root: u64,
+    owned_table_frames: Vec<u64>,
+}
+
+impl UserAddressSpace {
+    pub fn root(&self) -> u64 {
+        self.root
+    }
 }
 
 impl From<PhysicalMemoryError> for VirtualMemoryError {
@@ -159,6 +172,150 @@ pub unsafe fn current_root() -> Result<u64, VirtualMemoryError> {
     Ok(root)
 }
 
+/// Clone the kernel root and make the 1–2 GiB page-table path private.
+///
+/// This is the reserved low-half region containing the current ELF image and
+/// stack. Other low-half kernel mappings remain shared and supervisor-only.
+///
+/// # Safety
+/// The physical allocator and current identity map must be initialized. Calls
+/// must be serialized, and no other CPU may use or modify the returned root.
+pub unsafe fn create_user_address_space() -> Result<UserAddressSpace, VirtualMemoryError> {
+    const USER_PDPT_INDEX: usize = 1;
+    let kernel_root = unsafe { current_root()? } & PAGE_ADDRESS_MASK;
+    let mut owned = Vec::new();
+
+    let result = (|| {
+        // Copy PML4 and PDPT, then privately copy the page directory for 1–2 GiB.
+        let new_root = allocate_table(&mut owned)?;
+        let new_pdpt = allocate_table(&mut owned)?;
+        let new_directory = allocate_table(&mut owned)?;
+        unsafe {
+            ptr::copy_nonoverlapping(
+                kernel_root as *const u64,
+                new_root as *mut u64,
+                ENTRIES_PER_TABLE,
+            );
+            let root_entries = new_root as *mut u64;
+            let old_pml4_entry = ptr::read_volatile(root_entries);
+            if old_pml4_entry & PAGE_PRESENT == 0 {
+                return Err(VirtualMemoryError::InvalidPageTable);
+            }
+            ptr::copy_nonoverlapping(
+                (old_pml4_entry & PAGE_ADDRESS_MASK) as *const u64,
+                new_pdpt as *mut u64,
+                ENTRIES_PER_TABLE,
+            );
+            let pdpt_entries = new_pdpt as *mut u64;
+            let old_pdpt_entry = ptr::read_volatile(pdpt_entries.add(USER_PDPT_INDEX));
+            if old_pdpt_entry & PAGE_PRESENT == 0 || old_pdpt_entry & PAGE_SIZE_FLAG != 0 {
+                return Err(VirtualMemoryError::InvalidPageTable);
+            }
+            ptr::copy_nonoverlapping(
+                (old_pdpt_entry & PAGE_ADDRESS_MASK) as *const u64,
+                new_directory as *mut u64,
+                ENTRIES_PER_TABLE,
+            );
+
+            let directory = new_directory as *mut u64;
+            for pd_index in 0..ENTRIES_PER_TABLE {
+                let entry = ptr::read_volatile(directory.add(pd_index));
+                if entry & PAGE_PRESENT == 0 || entry & PAGE_SIZE_FLAG != 0 {
+                    continue;
+                }
+                let private_table = allocate_table(&mut owned)?;
+                let old_table = (entry & PAGE_ADDRESS_MASK) as *const u64;
+                let leaves = private_table as *mut u64;
+                for pt_index in 0..ENTRIES_PER_TABLE {
+                    let va = (1u64 << 30) | ((pd_index as u64) << 21) | ((pt_index as u64) << 12);
+                    let old_leaf = ptr::read_volatile(old_table.add(pt_index));
+                    if old_leaf & PAGE_PRESENT != 0 {
+                        // The kernel identity map is the only mapping copied here.
+                        // Rebuild it as supervisor writable identity leaves so no
+                        // previous user mapping or user permission can leak in.
+                        ptr::write_volatile(
+                            leaves.add(pt_index),
+                            va | PAGE_PRESENT | PAGE_WRITABLE,
+                        );
+                    }
+                }
+                ptr::write_volatile(
+                    directory.add(pd_index),
+                    private_table | PAGE_PRESENT | PAGE_WRITABLE,
+                );
+            }
+            ptr::write_volatile(
+                root_entries,
+                new_pdpt | (old_pml4_entry & !PAGE_ADDRESS_MASK),
+            );
+            ptr::write_volatile(
+                pdpt_entries.add(USER_PDPT_INDEX),
+                new_directory | (old_pdpt_entry & !PAGE_ADDRESS_MASK),
+            );
+        }
+        compiler_fence(Ordering::SeqCst);
+        Ok(new_root)
+    })();
+
+    match result {
+        Ok(root) => Ok(UserAddressSpace {
+            root,
+            owned_table_frames: owned,
+        }),
+        Err(error) => {
+            for frame in owned.into_iter().rev() {
+                // SAFETY: failed construction never activated or published this root.
+                let _ = unsafe { physical_memory::free_frame(frame) };
+            }
+            Err(error)
+        }
+    }
+}
+
+/// Release the page-table frames owned by an inactive user address space.
+///
+/// # Safety
+/// The address space must not be active on any CPU and all user mappings must
+/// have been removed or their data frames otherwise reclaimed by the caller.
+pub unsafe fn destroy_user_address_space(
+    mut address_space: UserAddressSpace,
+) -> Result<(), VirtualMemoryError> {
+    let active = unsafe { current_root()? } & PAGE_ADDRESS_MASK;
+    if active == address_space.root {
+        return Err(VirtualMemoryError::InvalidPageTable);
+    }
+    for frame in address_space.owned_table_frames.drain(..).rev() {
+        // SAFETY: ownership was recorded at allocation and root is inactive.
+        unsafe { physical_memory::free_frame(frame)? };
+    }
+    Ok(())
+}
+
+/// Switch CR3 to a page-table root allocated below 4 GiB.
+///
+/// # Safety
+/// `root` must name a valid PML4 whose active mappings keep the current kernel,
+/// stack, IDT, and all data used by the caller mapped supervisor-accessibly.
+/// Calls must be serialized on this single-core implementation.
+pub unsafe fn activate_root(root: u64) -> Result<u64, VirtualMemoryError> {
+    if root >= MAPPED_BYTES || !root.is_multiple_of(PAGE_SIZE as u64) {
+        return Err(VirtualMemoryError::UnsupportedAddressRange);
+    }
+    let previous = unsafe { current_root()? } & PAGE_ADDRESS_MASK;
+    compiler_fence(Ordering::SeqCst);
+    // SAFETY: caller guarantees that root is an initialized valid page table.
+    unsafe { asm!("mov cr3, {root}", root = in(reg) root, options(nostack, preserves_flags)) };
+    Ok(previous)
+}
+
+fn allocate_table(owned: &mut Vec<u64>) -> Result<u64, VirtualMemoryError> {
+    let frame = unsafe { physical_memory::allocate_frame()? };
+    // SAFETY: freshly allocated, aligned frame below 4 GiB, identity mapped.
+    unsafe { ptr::write_bytes(frame as *mut u8, 0, PAGE_SIZE) };
+    owned.push(frame);
+    Ok(frame)
+}
+
 /// Map a caller-owned physical page at a user-accessible virtual address.
 ///
 /// If the address is inside an existing 2 MiB identity mapping, that mapping is
@@ -175,6 +332,21 @@ pub unsafe fn map_user_page(
     physical_address: u64,
     writable: bool,
 ) -> Result<(), VirtualMemoryError> {
+    let root = unsafe { current_root()? } & PAGE_ADDRESS_MASK;
+    unsafe { map_user_page_in_root(root, virtual_address, physical_address, writable) }
+}
+
+/// Map a page into the specified address space.
+///
+/// # Safety
+/// The root must be a valid, privately mutable address space; the caller owns
+/// the physical frame and reserves the virtual address. Calls are serialized.
+pub unsafe fn map_user_page_in_root(
+    root: u64,
+    virtual_address: u64,
+    physical_address: u64,
+    writable: bool,
+) -> Result<(), VirtualMemoryError> {
     const PAGE_SIZE: u64 = 4096;
     if virtual_address >= MAPPED_BYTES
         || physical_address >= MAPPED_BYTES
@@ -187,8 +359,10 @@ pub unsafe fn map_user_page(
         return Err(VirtualMemoryError::InvalidBootInfo);
     }
 
-    // SAFETY: the active page tables remain identity mapped below 4 GiB.
-    let root = unsafe { current_root()? } & PAGE_ADDRESS_MASK;
+    if root >= MAPPED_BYTES || !root.is_multiple_of(PAGE_SIZE) {
+        return Err(VirtualMemoryError::UnsupportedAddressRange);
+    }
+    // SAFETY: caller guarantees this initialized root and all table frames are identity mapped.
     let pml4 = root as *mut u64;
     let pml4_index = ((virtual_address >> 39) & 0x1ff) as usize;
     let pdpt_index = ((virtual_address >> 30) & 0x1ff) as usize;
@@ -260,17 +434,82 @@ pub unsafe fn map_user_page(
         ptr::write_volatile(directory.add(pd_index), current_directory_entry | PAGE_USER);
     }
     // SAFETY: this invalidates the changed leaf translation on the current CPU.
-    unsafe { asm!("invlpg [{}]", in(reg) virtual_address, options(nostack, preserves_flags)) };
+    if (unsafe { current_root()? } & PAGE_ADDRESS_MASK) == root {
+        // SAFETY: this invalidates the changed leaf translation on the current CPU.
+        unsafe { asm!("invlpg [{}]", in(reg) virtual_address, options(nostack, preserves_flags)) };
+    }
     Ok(())
 }
 
-/// Restore the supervisor identity mapping for a previously installed user page.
+/// Map a page and retain ownership of any page table allocated while splitting
+/// a large-page entry in this address space.
 ///
 /// # Safety
-/// The caller must serialize page-table changes, ensure the page is no longer
-/// executing or accessed by user code, and own the mapped frame before freeing it.
-/// The virtual address must be page-aligned and below 4 GiB.
-pub unsafe fn unmap_user_page(virtual_address: u64) -> Result<u64, VirtualMemoryError> {
+/// Same mapping requirements as [`map_user_page_in_root`]; `address_space`
+/// must be inactive or otherwise exclusively owned by the caller.
+pub unsafe fn map_user_page_in_space(
+    address_space: &mut UserAddressSpace,
+    virtual_address: u64,
+    physical_address: u64,
+    writable: bool,
+) -> Result<(), VirtualMemoryError> {
+    // Reserve a potentially required split table in the address-space owner
+    // before the generic mapper publishes its PDE.
+    let pdpt_index = ((virtual_address >> 30) & 0x1ff) as usize;
+    let pd_index = ((virtual_address >> 21) & 0x1ff) as usize;
+    let root_entries = address_space.root as *mut u64;
+    // SAFETY: root and indices are bounded; frames are identity mapped.
+    let pml4_entry = unsafe { ptr::read_volatile(root_entries) };
+    if pml4_entry & PAGE_PRESENT == 0 {
+        return Err(VirtualMemoryError::InvalidPageTable);
+    }
+    let pdpt = (pml4_entry & PAGE_ADDRESS_MASK) as *mut u64;
+    // SAFETY: present PML4 entry points to a resident PDPT.
+    let pdpt_entry = unsafe { ptr::read_volatile(pdpt.add(pdpt_index)) };
+    if pdpt_entry & PAGE_PRESENT == 0 {
+        return Err(VirtualMemoryError::InvalidPageTable);
+    }
+    let directory = (pdpt_entry & PAGE_ADDRESS_MASK) as *mut u64;
+    // SAFETY: present PDPT entry points to a resident page directory.
+    let directory_entry = unsafe { ptr::read_volatile(directory.add(pd_index)) };
+    if directory_entry & PAGE_PRESENT != 0 && directory_entry & PAGE_SIZE_FLAG != 0 {
+        let frame = allocate_table(&mut address_space.owned_table_frames)?;
+        let entries = frame as *mut u64;
+        for index in 0..ENTRIES_PER_TABLE {
+            let Some(entry) = split_large_page_entry(directory_entry, index) else {
+                return Err(VirtualMemoryError::InvalidPageTable);
+            };
+            // SAFETY: allocated page table has 512 entries.
+            unsafe { ptr::write_volatile(entries.add(index), entry & !PAGE_USER) };
+        }
+        compiler_fence(Ordering::SeqCst);
+        // SAFETY: complete private table replaces this address space's large PDE.
+        unsafe {
+            ptr::write_volatile(
+                directory.add(pd_index),
+                frame | PAGE_PRESENT | PAGE_WRITABLE,
+            )
+        };
+    }
+    unsafe {
+        map_user_page_in_root(
+            address_space.root,
+            virtual_address,
+            physical_address,
+            writable,
+        )
+    }
+}
+
+/// Restore the supervisor identity leaf in an arbitrary address space.
+///
+/// # Safety
+/// The root must be valid and privately mutable. The page must no longer be
+/// executing or accessed by user code; calls must be serialized.
+pub unsafe fn unmap_user_page_in_root(
+    root: u64,
+    virtual_address: u64,
+) -> Result<u64, VirtualMemoryError> {
     if virtual_address >= MAPPED_BYTES || !virtual_address.is_multiple_of(PAGE_SIZE as u64) {
         return Err(VirtualMemoryError::UnsupportedAddressRange);
     }
@@ -278,8 +517,10 @@ pub unsafe fn unmap_user_page(virtual_address: u64) -> Result<u64, VirtualMemory
         return Err(VirtualMemoryError::InvalidBootInfo);
     }
 
-    // SAFETY: active page tables are resident in the identity map below 4 GiB.
-    let root = unsafe { current_root()? } & PAGE_ADDRESS_MASK;
+    if root >= MAPPED_BYTES || !root.is_multiple_of(PAGE_SIZE as u64) {
+        return Err(VirtualMemoryError::UnsupportedAddressRange);
+    }
+    // SAFETY: caller guarantees this initialized root and all table frames are identity mapped.
     let pml4 = root as *mut u64;
     let pml4_index = ((virtual_address >> 39) & 0x1ff) as usize;
     let pdpt_index = ((virtual_address >> 30) & 0x1ff) as usize;
@@ -314,8 +555,10 @@ pub unsafe fn unmap_user_page(virtual_address: u64) -> Result<u64, VirtualMemory
     let identity_entry = virtual_address | PAGE_PRESENT | PAGE_WRITABLE;
     // SAFETY: restore the original supervisor writable identity mapping.
     unsafe { ptr::write_volatile(table.add(pt_index), identity_entry) };
-    // SAFETY: invalidate the stale translation for this page on the current CPU.
-    unsafe { asm!("invlpg [{}]", in(reg) virtual_address, options(nostack, preserves_flags)) };
+    if (unsafe { current_root()? } & PAGE_ADDRESS_MASK) == root {
+        // SAFETY: invalidate the stale translation for this page on the current CPU.
+        unsafe { asm!("invlpg [{}]", in(reg) virtual_address, options(nostack, preserves_flags)) };
+    }
     Ok(mapped_frame)
 }
 

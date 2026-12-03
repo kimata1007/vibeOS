@@ -6,7 +6,7 @@ use vibeos_kernel::user_elf::{
     parse_user_elf,
 };
 
-use crate::{interrupts, physical_memory, virtual_memory};
+use crate::{interrupts, logger, physical_memory, virtual_memory};
 
 type UserMapping = (u64, u64);
 
@@ -16,11 +16,17 @@ pub fn ring3_elf_smoke_test() -> bool {
     run_user_elf(&file)
 }
 
-/// Load and execute one validated ELF image in the shared, one-shot user mapping.
+/// Load and execute one validated ELF image in a private one-shot address space.
 pub fn run_user_elf(file: &[u8]) -> bool {
     let Ok(image) = parse_user_elf(file) else {
         return false;
     };
+    // SAFETY: loader runs serialized on the single boot CPU after VM initialization.
+    let Ok(mut address_space) = (unsafe { virtual_memory::create_user_address_space() }) else {
+        logger::error(format_args!("User address-space creation failed"));
+        return false;
+    };
+    let root = address_space.root();
     let mut mappings = Vec::with_capacity(MAX_LOAD_PAGES + 1);
 
     for segment in &image.segments[..image.segment_count] {
@@ -31,27 +37,41 @@ pub fn run_user_elf(file: &[u8]) -> bool {
             let frame = match unsafe { physical_memory::allocate_frame() } {
                 Ok(frame) => frame,
                 Err(_) => {
-                    reclaim_mappings(&mut mappings);
+                    logger::error(format_args!("User ELF frame allocation failed"));
+                    reclaim_mappings(root, &mut mappings);
+                    // SAFETY: the new root was never activated on this failure path.
+                    let _ = unsafe { virtual_memory::destroy_user_address_space(address_space) };
                     return false;
                 }
             };
             let page =
                 unsafe { core::slice::from_raw_parts_mut(frame as *mut u8, PAGE_SIZE as usize) };
             if fill_load_page(file, segment, page_address, page).is_err() {
+                logger::error(format_args!("User ELF page population failed"));
                 // SAFETY: the frame is exclusively owned and remains unmapped.
                 let _ = unsafe { physical_memory::free_frame(frame) };
-                reclaim_mappings(&mut mappings);
+                reclaim_mappings(root, &mut mappings);
+                // SAFETY: the new root was never activated on this failure path.
+                let _ = unsafe { virtual_memory::destroy_user_address_space(address_space) };
                 return false;
             }
             // SAFETY: ELF validation bounded and separated this user VA; the frame is owned.
-            if unsafe {
-                virtual_memory::map_user_page(page_address, frame, segment.flags & 0x2 != 0)
-            }
-            .is_err()
-            {
+            if let Err(error) = unsafe {
+                virtual_memory::map_user_page_in_space(
+                    &mut address_space,
+                    page_address,
+                    frame,
+                    segment.flags & 0x2 != 0,
+                )
+            } {
+                logger::error(format_args!(
+                    "User ELF page mapping failed at {page_address:#x}: {error:?}"
+                ));
                 // SAFETY: failed map did not publish the requested leaf.
                 let _ = unsafe { physical_memory::free_frame(frame) };
-                reclaim_mappings(&mut mappings);
+                reclaim_mappings(root, &mut mappings);
+                // SAFETY: the new root was never activated on this failure path.
+                let _ = unsafe { virtual_memory::destroy_user_address_space(address_space) };
                 return false;
             }
             mappings.push((page_address, frame));
@@ -63,33 +83,70 @@ pub fn run_user_elf(file: &[u8]) -> bool {
     let stack_frame = match unsafe { physical_memory::allocate_frame() } {
         Ok(frame) => frame,
         Err(_) => {
-            reclaim_mappings(&mut mappings);
+            logger::error(format_args!("User stack allocation failed"));
+            reclaim_mappings(root, &mut mappings);
+            // SAFETY: the new root was never activated on this failure path.
+            let _ = unsafe { virtual_memory::destroy_user_address_space(address_space) };
             return false;
         }
     };
     // SAFETY: stack_frame is a newly allocated, writable 4 KiB frame.
     unsafe { core::ptr::write_bytes(stack_frame as *mut u8, 0, PAGE_SIZE as usize) };
     // SAFETY: the ELF image range excludes the reserved initial stack page.
-    if unsafe { virtual_memory::map_user_page(USER_STACK_PAGE, stack_frame, true) }.is_err() {
+    if unsafe {
+        virtual_memory::map_user_page_in_space(
+            &mut address_space,
+            USER_STACK_PAGE,
+            stack_frame,
+            true,
+        )
+    }
+    .is_err()
+    {
+        logger::error(format_args!("User stack mapping failed"));
         // SAFETY: failed mapping leaves this new stack frame unreachable.
         let _ = unsafe { physical_memory::free_frame(stack_frame) };
-        reclaim_mappings(&mut mappings);
+        reclaim_mappings(root, &mut mappings);
+        // SAFETY: the new root was never activated on this failure path.
+        let _ = unsafe { virtual_memory::destroy_user_address_space(address_space) };
         return false;
     }
     mappings.push((USER_STACK_PAGE, stack_frame));
 
+    // SAFETY: private root retains the kernel's supervisor mappings and adds only
+    // the validated user ELF and dedicated stack pages.
+    let Ok(kernel_root) = (unsafe { virtual_memory::activate_root(root) }) else {
+        logger::error(format_args!("User address-space activation failed"));
+        reclaim_mappings(root, &mut mappings);
+        // SAFETY: activation failed before changing CR3.
+        let _ = unsafe { virtual_memory::destroy_user_address_space(address_space) };
+        return false;
+    };
+    if unsafe { virtual_memory::current_root() }
+        .is_ok_and(|active| active & 0x000f_ffff_ffff_f000 == root)
+    {
+        logger::info(format_args!(
+            "Private user address space activated: root={root:#x}, kernel={kernel_root:#x}"
+        ));
+    }
     interrupts::reset_user_syscall_count();
     // SAFETY: parser and loader installed the entry and stack as user-accessible pages.
     unsafe { interrupts::enter_user(image.entry, USER_STACK_TOP) };
     let exited = interrupts::user_syscall_count() == 1;
-    reclaim_mappings(&mut mappings);
-    exited
+    // SAFETY: ring-3 execution returned to the kernel and the saved root is valid.
+    if unsafe { virtual_memory::activate_root(kernel_root) }.is_err() {
+        return false;
+    }
+    reclaim_mappings(root, &mut mappings);
+    // SAFETY: this root is now inactive and all image/stack frames were unmapped.
+    let destroyed = unsafe { virtual_memory::destroy_user_address_space(address_space) }.is_ok();
+    exited && destroyed
 }
 
-fn reclaim_mappings(mappings: &mut Vec<UserMapping>) {
+fn reclaim_mappings(root: u64, mappings: &mut Vec<UserMapping>) {
     while let Some((virtual_address, expected_frame)) = mappings.pop() {
         // SAFETY: user execution has returned (or loading failed) and this path is serialized.
-        if let Ok(frame) = unsafe { virtual_memory::unmap_user_page(virtual_address) }
+        if let Ok(frame) = unsafe { virtual_memory::unmap_user_page_in_root(root, virtual_address) }
             && frame == expected_frame
         {
             // SAFETY: the page is unmapped and the allocator-owned frame is no longer used.
