@@ -918,6 +918,126 @@ impl Fat16<'_> {
         self.write_directory_entry(slot, name, 0x20, first_cluster, contents.len() as u32)
     }
 
+    /// Replace the contents of an existing regular file using copy-on-write clusters.
+    ///
+    /// The old directory entry remains intact until all new data and FAT links are written.
+    /// If storage fails before publication, newly allocated clusters can leak. A failure while
+    /// reclaiming the old chain happens after the new contents have become visible.
+    pub fn replace_file(&mut self, path: &[[u8; 11]], contents: &[u8]) -> Result<(), Fat16Error> {
+        if path.is_empty() || path.iter().any(|name| !valid_short_name(name)) {
+            return Err(Fat16Error::InvalidPath);
+        }
+        if contents.len() > u32::MAX as usize {
+            return Err(Fat16Error::FileTooLarge);
+        }
+        let mut parent = FatDirectory::Root;
+        for name in &path[..path.len() - 1] {
+            let entry = self
+                .find_entry(&parent, name)?
+                .ok_or(Fat16Error::NotFound)?;
+            if entry.attributes & 0x10 == 0 {
+                return Err(Fat16Error::NotDirectory);
+            }
+            parent = FatDirectory::Cluster(entry.first_cluster);
+        }
+        let name = &path[path.len() - 1];
+        let (slot, existing) = self
+            .find_entry_slot(&parent, name)?
+            .ok_or(Fat16Error::NotFound)?;
+        if existing.attributes & 0x10 != 0 {
+            return Err(Fat16Error::IsDirectory);
+        }
+        let old_cluster_count = self.count_file_clusters(existing)?;
+
+        let bytes_per_cluster = self.volume.sectors_per_cluster as usize * 512;
+        let required_clusters = contents.len().div_ceil(bytes_per_cluster);
+        if required_clusters > self.volume.cluster_count as usize
+            || self.free_cluster_count()? < required_clusters as u32
+        {
+            return Err(Fat16Error::NoSpace);
+        }
+
+        let mut first_cluster = 0u16;
+        let mut previous_cluster = None;
+        let mut next_search = 2u32;
+        let mut content_offset = 0usize;
+        for _ in 0..required_clusters {
+            let cluster = self
+                .find_free_cluster_from(next_search)?
+                .ok_or(Fat16Error::NoSpace)?;
+            next_search = cluster as u32 + 1;
+            let end = (content_offset + bytes_per_cluster).min(contents.len());
+            self.write_cluster_data(cluster, &contents[content_offset..end])?;
+            self.write_fat_entry(cluster, 0xfff8)?;
+            if let Some(previous) = previous_cluster {
+                self.write_fat_entry(previous, cluster)?;
+            } else {
+                first_cluster = cluster;
+            }
+            previous_cluster = Some(cluster);
+            content_offset = end;
+        }
+
+        self.update_file_directory_entry(slot, first_cluster, contents.len() as u32)?;
+        let mut current = existing.first_cluster;
+        for _ in 0..old_cluster_count {
+            let next = self.next_cluster(current)?;
+            self.write_fat_entry(current, 0)?;
+            match next {
+                Some(cluster) => current = cluster,
+                None => break,
+            }
+        }
+        Ok(())
+    }
+
+    fn count_file_clusters(&mut self, entry: FatDirectoryEntry) -> Result<u32, Fat16Error> {
+        if entry.first_cluster == 0 {
+            return if entry.file_size == 0 {
+                Ok(0)
+            } else {
+                Err(Fat16Error::InvalidClusterChain)
+            };
+        }
+        let bytes_per_cluster = self.volume.sectors_per_cluster as u64 * 512;
+        let required = u64::from(entry.file_size).div_ceil(bytes_per_cluster);
+        let mut current = entry.first_cluster;
+        let mut count = 0u32;
+        for _ in 0..self.volume.cluster_count {
+            self.cluster_lba(current)?;
+            count += 1;
+            match self.next_cluster(current)? {
+                Some(next) => current = next,
+                None => {
+                    return if u64::from(count) >= required {
+                        Ok(count)
+                    } else {
+                        Err(Fat16Error::InvalidClusterChain)
+                    };
+                }
+            }
+        }
+        Err(Fat16Error::InvalidClusterChain)
+    }
+
+    fn update_file_directory_entry(
+        &mut self,
+        slot: DirectorySlot,
+        first_cluster: u16,
+        file_size: u32,
+    ) -> Result<(), Fat16Error> {
+        let mut sector = [0u8; 512];
+        self.device
+            .read_blocks(slot.lba, &mut sector)
+            .map_err(Fat16Error::Device)?;
+        let entry = &mut sector[slot.offset..slot.offset + 32];
+        entry[26..28].copy_from_slice(&first_cluster.to_le_bytes());
+        entry[28..32].copy_from_slice(&file_size.to_le_bytes());
+        self.device
+            .write_blocks(slot.lba, &sector)
+            .map_err(Fat16Error::Device)
+    }
+
     /// Create an 8.3 directory in an existing directory, including `.` and `..` entries.
     pub fn create_directory(&mut self, path: &[[u8; 11]]) -> Result<(), Fat16Error> {
         if path.is_empty() || path.iter().any(|name| !valid_short_name(name)) {
@@ -2009,6 +2129,72 @@ mod tests {
         let empty_path = [*b"EMPTY      "];
         assert_eq!(filesystem.create_file(&empty_path, b""), Ok(()));
         assert_eq!(filesystem.read_file(&empty_path, &mut []), Ok(0));
+    }
+
+    #[test]
+    fn fat16_replaces_file_contents_and_reclaims_old_clusters() {
+        let mut disk = SparseDisk::make_fat16();
+        let mut filesystem = Fat16::mount(&mut disk).unwrap();
+        let path = [*b"DIR        ", *b"TEST    TXT"];
+        let initial_free_clusters = filesystem.free_cluster_count().unwrap();
+        let expanded = [b'N'; 1500];
+        assert_eq!(filesystem.replace_file(&path, &expanded), Ok(()));
+        let after_expand = filesystem.free_cluster_count().unwrap();
+        assert_eq!(after_expand, initial_free_clusters - 1);
+        let mut readback = [0u8; 1500];
+        assert_eq!(filesystem.read_file(&path, &mut readback), Ok(1500));
+        assert_eq!(readback, expanded);
+
+        assert_eq!(filesystem.replace_file(&path, b"short"), Ok(()));
+        assert_eq!(filesystem.free_cluster_count().unwrap(), after_expand + 2);
+        let mut short = [0u8; 5];
+        assert_eq!(filesystem.read_file(&path, &mut short), Ok(5));
+        assert_eq!(&short, b"short");
+
+        assert_eq!(filesystem.replace_file(&path, b""), Ok(()));
+        assert_eq!(filesystem.read_file(&path, &mut []), Ok(0));
+        assert_eq!(filesystem.free_cluster_count().unwrap(), after_expand + 3);
+    }
+
+    #[test]
+    fn fat16_replace_rejects_directories_missing_files_and_invalid_paths() {
+        let mut disk = SparseDisk::make_fat16();
+        let mut filesystem = Fat16::mount(&mut disk).unwrap();
+        assert_eq!(
+            filesystem.replace_file(&[*b"DIR        "], b"contents"),
+            Err(Fat16Error::IsDirectory)
+        );
+        assert_eq!(
+            filesystem.replace_file(&[*b"MISSING TXT"], b"contents"),
+            Err(Fat16Error::NotFound)
+        );
+        assert_eq!(
+            filesystem.replace_file(&[], b"contents"),
+            Err(Fat16Error::InvalidPath)
+        );
+        assert_eq!(
+            filesystem.replace_file(&[*b"BAD/NAME   "], b"contents"),
+            Err(Fat16Error::InvalidPath)
+        );
+    }
+
+    #[test]
+    fn fat16_replace_rejects_a_cyclic_old_chain_before_allocating_new_clusters() {
+        let mut disk = SparseDisk::make_fat16();
+        let fat = &mut disk
+            .sectors
+            .iter_mut()
+            .find(|(lba, _)| *lba == 2)
+            .unwrap()
+            .1;
+        fat[12..14].copy_from_slice(&5u16.to_le_bytes());
+        let mut filesystem = Fat16::mount(&mut disk).unwrap();
+        let free_before = filesystem.free_cluster_count().unwrap();
+        assert_eq!(
+            filesystem.replace_file(&[*b"DIR        ", *b"TEST    TXT"], b"replacement"),
+            Err(Fat16Error::InvalidClusterChain)
+        );
+        assert_eq!(filesystem.free_cluster_count().unwrap(), free_before);
     }
 
     #[test]
