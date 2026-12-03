@@ -217,6 +217,14 @@ extern "C" fn kernel_main(info: *const vibeos_kernel::BootInfo) -> ! {
         Err(error) => logger::error(format_args!("PIT initialization failed: {error:?}")),
     }
 
+    if ring3_syscall_smoke_test() {
+        logger::info(format_args!("Ring-3 entry and exit syscall verified"));
+    } else {
+        logger::error(format_args!(
+            "Ring-3 entry and exit syscall smoke test failed"
+        ));
+    }
+
     // The loader stack and map remain reserved until the kernel no longer needs them.
     if !info.is_null() {
         logger::info(format_args!("VibeOS kernel entered after ExitBootServices"));
@@ -357,6 +365,56 @@ fn user_page_mapping_smoke_test() -> bool {
     unsafe { core::ptr::write_volatile(alias, MARKER ^ u64::MAX) };
     // SAFETY: both addresses alias the same exclusively owned physical frame.
     unsafe { core::ptr::read_volatile(frame as *const u64) == MARKER ^ u64::MAX }
+}
+
+fn ring3_syscall_smoke_test() -> bool {
+    const USER_CODE_VA: u64 = 0x6000_1000;
+    const USER_STACK_VA: u64 = 0x6000_2000;
+    const PAGE_SIZE: usize = 4096;
+    const EXIT_SYSCALL: [u8; 9] = [0xb8, 0, 0, 0, 0, 0xcd, 0x80, 0x0f, 0x0b];
+
+    // SAFETY: the boot path is single-core and serializes physical allocation.
+    let code_frame = match unsafe { physical_memory::allocate_frame() } {
+        Ok(frame) => frame,
+        Err(_) => return false,
+    };
+    // SAFETY: the boot path is single-core and serializes physical allocation.
+    let stack_frame = match unsafe { physical_memory::allocate_frame() } {
+        Ok(frame) => frame,
+        Err(_) => {
+            // SAFETY: code_frame is still unmapped and exclusively owned.
+            let _ = unsafe { physical_memory::free_frame(code_frame) };
+            return false;
+        }
+    };
+
+    // SAFETY: both frames are newly allocated and exclusively owned by the smoke test.
+    unsafe {
+        core::ptr::write_bytes(code_frame as *mut u8, 0, PAGE_SIZE);
+        core::ptr::copy_nonoverlapping(
+            EXIT_SYSCALL.as_ptr(),
+            code_frame as *mut u8,
+            EXIT_SYSCALL.len(),
+        );
+        core::ptr::write_bytes(stack_frame as *mut u8, 0, PAGE_SIZE);
+    }
+    // SAFETY: these fixed VAs are reserved for this one-shot test and both frames stay allocated.
+    if unsafe { virtual_memory::map_user_page(USER_CODE_VA, code_frame, false) }.is_err() {
+        // SAFETY: mapping failed before the code frame became reachable at USER_CODE_VA.
+        let _ = unsafe { physical_memory::free_frame(code_frame) };
+        // SAFETY: stack_frame was not mapped.
+        let _ = unsafe { physical_memory::free_frame(stack_frame) };
+        return false;
+    }
+    // SAFETY: the stack VA is reserved and stack_frame remains allocated.
+    if unsafe { virtual_memory::map_user_page(USER_STACK_VA, stack_frame, true) }.is_err() {
+        return false;
+    }
+
+    interrupts::reset_user_syscall_count();
+    // SAFETY: GDT/IDT/TSS are initialized and both pages are user accessible.
+    unsafe { interrupts::enter_user(USER_CODE_VA, USER_STACK_VA + PAGE_SIZE as u64) };
+    interrupts::user_syscall_count() == 1
 }
 
 #[panic_handler]

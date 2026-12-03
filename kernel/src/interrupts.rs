@@ -11,8 +11,12 @@ use crate::{gdt, logger, pic};
 const EXCEPTION_COUNT: usize = 32;
 const IRQ_COUNT: usize = 16;
 const IRQ_VECTOR_BASE: usize = 32;
+const SYSCALL_VECTOR: usize = 0x80;
 const KERNEL_CODE_SELECTOR: u16 = 0x08;
 const DOUBLE_FAULT_IST: u8 = 1;
+const SYSCALL_KERNEL_STACK_SIZE: usize = 16 * 1024;
+const USER_CODE_SELECTOR: u64 = 0x23;
+const USER_DATA_SELECTOR: u64 = 0x1b;
 
 type IrqHandler = extern "C" fn();
 
@@ -50,6 +54,12 @@ impl IdtEntry {
             reserved: 0,
         }
     }
+
+    fn user_interrupt_gate(handler: u64) -> Self {
+        let mut entry = Self::interrupt_gate(handler, 0);
+        entry.attributes = 0xee; // Present, DPL 3, 64-bit interrupt gate.
+        entry
+    }
 }
 
 #[repr(C, packed)]
@@ -85,14 +95,36 @@ struct ExceptionFrame {
 #[repr(align(16))]
 struct DoubleFaultStack([u8; 16 * 1024]);
 
+#[repr(align(16))]
+struct SyscallKernelStack([u8; SYSCALL_KERNEL_STACK_SIZE]);
+
 static mut IDT: [IdtEntry; 256] = [IdtEntry::MISSING; 256];
 static mut DOUBLE_FAULT_STACK: DoubleFaultStack = DoubleFaultStack([0; 16 * 1024]);
+static mut SYSCALL_KERNEL_STACK: SyscallKernelStack =
+    SyscallKernelStack([0; SYSCALL_KERNEL_STACK_SIZE]);
 static mut IRQ_HANDLERS: [Option<IrqHandler>; IRQ_COUNT] = [None; IRQ_COUNT];
 static IRQ_SMOKE_COUNT: AtomicUsize = AtomicUsize::new(0);
+static USER_SYSCALL_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+#[unsafe(no_mangle)]
+static mut vibeos_user_resume_rsp: u64 = 0;
+
+#[repr(C)]
+struct UserSyscallFrame {
+    rax: u64,
+    _registers: [u64; 14],
+    rip: u64,
+    cs: u64,
+    rflags: u64,
+    rsp: u64,
+    ss: u64,
+}
 
 unsafe extern "C" {
     static vibeos_exception_stub_table: [usize; EXCEPTION_COUNT];
     static vibeos_irq_stub_table: [usize; IRQ_COUNT];
+    fn vibeos_syscall_entry();
+    fn vibeos_enter_user(entry: u64, stack: u64);
 }
 
 global_asm!(
@@ -165,6 +197,105 @@ global_asm!(
     "IRQ_STUB 13, 45",
     "IRQ_STUB 14, 46",
     "IRQ_STUB 15, 47",
+    ".global vibeos_enter_user",
+    "vibeos_enter_user:",
+    "pushfq",
+    "push r15",
+    "push r14",
+    "push r13",
+    "push r12",
+    "push r11",
+    "push r10",
+    "push r9",
+    "push r8",
+    "push rdi",
+    "push rsi",
+    "push rbp",
+    "push rdx",
+    "push rcx",
+    "push rbx",
+    "push rax",
+    "mov [rip + vibeos_user_resume_rsp], rsp",
+    "push {user_data_selector}",
+    "push rsi",
+    "push 0x2",
+    "push {user_code_selector}",
+    "push rdi",
+    "xor eax, eax",
+    "xor ebx, ebx",
+    "xor ecx, ecx",
+    "xor edx, edx",
+    "xor ebp, ebp",
+    "xor esi, esi",
+    "xor edi, edi",
+    "xor r8d, r8d",
+    "xor r9d, r9d",
+    "xor r10d, r10d",
+    "xor r11d, r11d",
+    "xor r12d, r12d",
+    "xor r13d, r13d",
+    "xor r14d, r14d",
+    "xor r15d, r15d",
+    "iretq",
+    ".global vibeos_syscall_entry",
+    "vibeos_syscall_entry:",
+    "push r15",
+    "push r14",
+    "push r13",
+    "push r12",
+    "push r11",
+    "push r10",
+    "push r9",
+    "push r8",
+    "push rdi",
+    "push rsi",
+    "push rbp",
+    "push rdx",
+    "push rcx",
+    "push rbx",
+    "push rax",
+    "mov r12, rsp",
+    "mov rdi, rsp",
+    "and rsp, -16",
+    "call vibeos_syscall_dispatcher",
+    "test rax, rax",
+    "jnz 3f",
+    "mov rsp, r12",
+    "pop rax",
+    "pop rbx",
+    "pop rcx",
+    "pop rdx",
+    "pop rbp",
+    "pop rsi",
+    "pop rdi",
+    "pop r8",
+    "pop r9",
+    "pop r10",
+    "pop r11",
+    "pop r12",
+    "pop r13",
+    "pop r14",
+    "pop r15",
+    "iretq",
+    "3:",
+    "mov rsp, [rip + vibeos_user_resume_rsp]",
+    "pop rax",
+    "pop rbx",
+    "pop rcx",
+    "pop rdx",
+    "pop rbp",
+    "pop rsi",
+    "pop rdi",
+    "pop r8",
+    "pop r9",
+    "pop r10",
+    "pop r11",
+    "pop r12",
+    "pop r13",
+    "pop r14",
+    "pop r15",
+    "popfq",
+    "ret",
     ".global vibeos_exception_common",
     "vibeos_exception_common:",
     "push r15",
@@ -247,6 +378,8 @@ global_asm!(
     ".quad vibeos_irq_stub_4, vibeos_irq_stub_5, vibeos_irq_stub_6, vibeos_irq_stub_7",
     ".quad vibeos_irq_stub_8, vibeos_irq_stub_9, vibeos_irq_stub_10, vibeos_irq_stub_11",
     ".quad vibeos_irq_stub_12, vibeos_irq_stub_13, vibeos_irq_stub_14, vibeos_irq_stub_15",
+    user_code_selector = const USER_CODE_SELECTOR,
+    user_data_selector = const USER_DATA_SELECTOR,
 );
 
 /// Install gates for the first 32 architectural exception vectors.
@@ -261,6 +394,10 @@ pub unsafe fn initialize() {
     let double_fault_stack_top = unsafe { stack.add(size_of::<DoubleFaultStack>()) as u64 };
     // SAFETY: the TSS is already loaded, and this sets IST1 before its IDT gate is active.
     unsafe { gdt::set_ist1(double_fault_stack_top) };
+    // SAFETY: this stack is reserved for ring-3 entries for the CPU lifetime.
+    let syscall_stack = unsafe { ptr::addr_of_mut!(SYSCALL_KERNEL_STACK.0).cast::<u8>() };
+    // SAFETY: the stack is aligned, resident, and paired with the active TSS.
+    unsafe { gdt::set_rsp0(syscall_stack.add(SYSCALL_KERNEL_STACK_SIZE) as u64) };
 
     let handlers = ptr::addr_of!(vibeos_exception_stub_table).cast::<usize>();
     let irq_handlers = ptr::addr_of!(vibeos_irq_stub_table).cast::<usize>();
@@ -284,6 +421,12 @@ pub unsafe fn initialize() {
                 .write(IdtEntry::interrupt_gate(handler, 0))
         };
     }
+    let syscall_handler = vibeos_syscall_entry as *const () as usize as u64;
+    // SAFETY: the dedicated assembly entry is resident and vector 0x80 is in range.
+    unsafe {
+        idt.add(SYSCALL_VECTOR)
+            .write(IdtEntry::user_interrupt_gate(syscall_handler))
+    };
 
     let pointer = IdtPointer {
         limit: (size_of::<[IdtEntry; 256]>() - 1) as u16,
@@ -296,6 +439,44 @@ pub unsafe fn initialize() {
             pointer = in(reg) &pointer,
             options(readonly, nostack, preserves_flags)
         );
+    }
+}
+
+/// Enter ring 3 and return to the saved kernel call site when user code exits.
+///
+/// # Safety
+/// `entry` and `stack` must refer to mapped, user-accessible memory. The GDT,
+/// IDT, TSS and dedicated syscall stack must be initialized. This single-core
+/// prototype supports one active user transition at a time.
+pub unsafe fn enter_user(entry: u64, stack: u64) {
+    // SAFETY: caller establishes valid ring-3 mappings and initialize() installed the gate.
+    unsafe { vibeos_enter_user(entry, stack) };
+}
+
+pub fn reset_user_syscall_count() {
+    USER_SYSCALL_COUNT.store(0, Ordering::Relaxed);
+}
+
+pub fn user_syscall_count() -> usize {
+    USER_SYSCALL_COUNT.load(Ordering::Relaxed)
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn vibeos_syscall_dispatcher(frame: *mut UserSyscallFrame) -> u64 {
+    if frame.is_null() {
+        return 1;
+    }
+    // SAFETY: the assembly stub passes the saved register and hardware frame.
+    let frame = unsafe { &mut *frame };
+    match frame.rax {
+        0 => {
+            USER_SYSCALL_COUNT.fetch_add(1, Ordering::Relaxed);
+            1 // Exit the one-shot user-mode smoke program.
+        }
+        _ => {
+            frame.rax = u64::MAX;
+            0 // Unknown calls return an error to user mode.
+        }
     }
 }
 
