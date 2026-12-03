@@ -49,7 +49,7 @@ The current baseline is the merged framebuffer handoff (PR #7). There are no ope
 | 20e | FAT16 regular-file deletion and cluster reclamation | FAT16 directory creation (PR #39) | PR #40 open; CI passed |
 | 20f | FAT16 same-directory regular-file rename | FAT16 directory entry lookup (PR #39) | PR #41 open; CI passed |
 | 20g | FAT16 subdirectory cluster-chain growth | FAT16 directory creation and block writes | PR #42 open; CI passed |
-| 20h | FAT16 empty-directory removal and cluster reclamation | FAT16 directory chains and file deletion | In progress; PR #43 |
+| 20h | FAT16 empty-directory removal and cluster reclamation | FAT16 directory chains and file deletion | PR #43 open; CI passed |
 | 21 | ELF user image loading and initial user-mode entry | GDT/TSS, paging, filesystem | Planned |
 | 22 | Task state and context switching | GDT/TSS, IDT, kernel stacks | Planned |
 | 23 | Timer-driven scheduler | Tasks, timer, interrupt-safe switching | Planned |
@@ -131,4 +131,4 @@ PR #41 renames regular files in place within the same directory by replacing the
 
 PR #42 extends a full subdirectory by allocating and zeroing a free cluster, marking it as end-of-chain in every FAT copy, and linking the prior tail to it. The fixed-size FAT16 root directory remains unchanged. Host coverage fills a directory cluster, adds an overflow entry, and reads it through the extended chain. GitHub Actions run #56 passed on implementation commit `f07ad4b` and run #57 passed on documentation commit `8dc38e0`.
 
-PR #43 removes empty FAT16 subdirectories. It checks all active entries across the bounded cluster chain, permits only `.` and `..`, then unlinks the parent entry and releases the chain in every FAT copy. Nonempty directories are rejected. All 42 host tests pass, including multi-cluster directory removal and reclamation. QEMU OVMF/q35/TCG boot regression mounted FAT16 and read the 113,664-byte EFI loader; no volume writes were issued. CI is pending until the PR is opened.
+PR #43 removes empty FAT16 subdirectories. It checks all active entries across the bounded cluster chain, permits only `.` and `..`, then unlinks the parent entry and releases the chain in every FAT copy. Nonempty directories are rejected. All 42 host tests pass, including multi-cluster directory removal and reclamation. Both target builds, both Clippy checks, rustfmt, and QEMU OVMF/q35/TCG boot regression passed; QEMU mounted FAT16 and read the 113,664-byte EFI loader without issuing volume writes. GitHub Actions run #58 passed on commit `7775c41`.
