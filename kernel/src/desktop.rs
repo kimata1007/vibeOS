@@ -19,6 +19,9 @@ const DIRECTORY_PATH_CAPACITY: usize = 8;
 const FILE_ROW_Y: i32 = 226;
 const FILE_ROW_HEIGHT: i32 = 20;
 const UP_BUTTON_RECT: Rect = Rect::new(500, 108, 76, 24);
+const VIEWER_LINE_WIDTH: usize = 40;
+const VIEWER_LINE_CAPACITY: usize = 16;
+const VIEWER_VISIBLE_LINES: usize = 11;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DesktopFileEntry {
@@ -88,6 +91,9 @@ pub enum DesktopAction {
     SearchSubmitted,
     DirectoryRequested,
     ParentDirectoryRequested,
+    FileRequested,
+    ViewerClosed,
+    ViewerScrolled,
     WindowClosed,
 }
 
@@ -137,6 +143,7 @@ pub struct DesktopState {
     mouse_buttons: u8,
     window_open: bool,
     terminal_open: bool,
+    viewer_open: bool,
     window_x: i32,
     window_y: i32,
     dragging_window: bool,
@@ -158,6 +165,13 @@ pub struct DesktopState {
     pressed_file: Option<usize>,
     up_pressed: bool,
     directory_request: Option<DesktopFileEntry>,
+    file_request: Option<DesktopFileEntry>,
+    viewer_title: [u8; 13],
+    viewer_title_len: usize,
+    viewer_lines: [[u8; VIEWER_LINE_WIDTH]; VIEWER_LINE_CAPACITY],
+    viewer_line_lengths: [usize; VIEWER_LINE_CAPACITY],
+    viewer_line_count: usize,
+    viewer_scroll: usize,
 }
 
 impl DesktopState {
@@ -172,6 +186,7 @@ impl DesktopState {
             mouse_buttons: 0,
             window_open: true,
             terminal_open: false,
+            viewer_open: false,
             window_x: WINDOW_X,
             window_y: WINDOW_Y,
             dragging_window: false,
@@ -193,6 +208,13 @@ impl DesktopState {
             pressed_file: None,
             up_pressed: false,
             directory_request: None,
+            file_request: None,
+            viewer_title: [0; 13],
+            viewer_title_len: 0,
+            viewer_lines: [[0; VIEWER_LINE_WIDTH]; VIEWER_LINE_CAPACITY],
+            viewer_line_lengths: [0; VIEWER_LINE_CAPACITY],
+            viewer_line_count: 0,
+            viewer_scroll: 0,
         }
     }
 
@@ -210,6 +232,68 @@ impl DesktopState {
 
     pub const fn terminal_open(&self) -> bool {
         self.terminal_open
+    }
+
+    pub const fn viewer_open(&self) -> bool {
+        self.viewer_open
+    }
+
+    pub fn viewer_title(&self) -> &[u8] {
+        &self.viewer_title[..self.viewer_title_len]
+    }
+
+    pub fn viewer_line(&self, visible_index: usize) -> Option<&[u8]> {
+        let line_index = self.viewer_scroll.checked_add(visible_index)?;
+        if line_index >= self.viewer_line_count {
+            return None;
+        }
+        Some(&self.viewer_lines[line_index][..self.viewer_line_lengths[line_index]])
+    }
+
+    pub fn requested_file(&mut self) -> Option<DesktopFileEntry> {
+        self.file_request.take()
+    }
+
+    /// Store bounded printable text for the built-in read-only viewer.
+    pub fn set_file_viewer(&mut self, entry: DesktopFileEntry, contents: &[u8]) -> bool {
+        let mut lines = [[0u8; VIEWER_LINE_WIDTH]; VIEWER_LINE_CAPACITY];
+        let mut lengths = [0usize; VIEWER_LINE_CAPACITY];
+        let mut line_count = 1usize;
+        for &byte in contents {
+            if byte == b'\r' {
+                continue;
+            }
+            if byte == b'\n' {
+                if line_count == VIEWER_LINE_CAPACITY {
+                    return false;
+                }
+                line_count += 1;
+                continue;
+            }
+            if !(byte == b'\t' || (b' '..=b'~').contains(&byte)) {
+                return false;
+            }
+            if lengths[line_count - 1] == VIEWER_LINE_WIDTH {
+                if line_count == VIEWER_LINE_CAPACITY {
+                    return false;
+                }
+                line_count += 1;
+            }
+            let line_index = line_count - 1;
+            lines[line_index][lengths[line_index]] = if byte == b'\t' { b' ' } else { byte };
+            lengths[line_index] += 1;
+        }
+        let mut title = [0; 13];
+        let title_len = entry.format_name(&mut title).len();
+        self.viewer_title = title;
+        self.viewer_title_len = title_len;
+        self.viewer_lines = lines;
+        self.viewer_line_lengths = lengths;
+        self.viewer_line_count = line_count;
+        self.viewer_scroll = 0;
+        self.viewer_open = true;
+        self.terminal_open = false;
+        true
     }
 
     pub fn terminal_input(&self) -> &[u8] {
@@ -293,6 +377,23 @@ impl DesktopState {
     fn handle_key(&mut self, key: crate::KeyEvent) -> DesktopAction {
         if !self.window_open || !key.pressed {
             return DesktopAction::None;
+        }
+        if self.viewer_open {
+            match key.code {
+                0x01 => {
+                    self.viewer_open = false;
+                    return DesktopAction::ViewerClosed;
+                }
+                0x48 if self.viewer_scroll != 0 => {
+                    self.viewer_scroll -= 1;
+                    return DesktopAction::ViewerScrolled;
+                }
+                0x50 if self.viewer_scroll + VIEWER_VISIBLE_LINES < self.viewer_line_count => {
+                    self.viewer_scroll += 1;
+                    return DesktopAction::ViewerScrolled;
+                }
+                _ => return DesktopAction::None,
+            }
         }
         if self.terminal_open {
             return self.handle_terminal_key(key);
@@ -424,16 +525,19 @@ impl DesktopState {
         }
 
         if next_left {
-            self.search_focused =
-                !self.terminal_open && self.search_rect().contains(self.cursor_x, self.cursor_y);
-            self.button_pressed =
-                !self.terminal_open && self.button_rect().contains(self.cursor_x, self.cursor_y);
-            self.pressed_file = if !self.terminal_open {
+            self.search_focused = !self.terminal_open
+                && !self.viewer_open
+                && self.search_rect().contains(self.cursor_x, self.cursor_y);
+            self.button_pressed = !self.terminal_open
+                && !self.viewer_open
+                && self.button_rect().contains(self.cursor_x, self.cursor_y);
+            self.pressed_file = if !self.terminal_open && !self.viewer_open {
                 self.file_index_at(self.cursor_x, self.cursor_y)
             } else {
                 None
             };
             self.up_pressed = !self.terminal_open
+                && !self.viewer_open
                 && self.directory_depth != 0
                 && self.up_rect().contains(self.cursor_x, self.cursor_y);
             if self.close_rect().contains(self.cursor_x, self.cursor_y) {
@@ -467,6 +571,10 @@ impl DesktopState {
         if let Some(entry) = clicked_file.filter(|entry| entry.is_directory()) {
             self.directory_request = Some(entry);
             return DesktopAction::DirectoryRequested;
+        }
+        if let Some(entry) = clicked_file {
+            self.file_request = Some(entry);
+            return DesktopAction::FileRequested;
         }
         if clicked_button {
             self.open_terminal();
@@ -804,6 +912,53 @@ mod tests {
         assert!(!desktop.set_directory(&too_deep, &[]));
         assert!(desktop.directory_path().is_empty());
         assert_eq!(desktop.file_entry(0), Some(existing[0]));
+    }
+
+    #[test]
+    fn file_manager_requests_regular_files_and_opens_bounded_text_viewer() {
+        let mut desktop = DesktopState::new(1280, 800);
+        desktop.add_file_entry(*b"README  TXT", 0x20, 12);
+        desktop.handle_event(mouse(0, -540, 174));
+        desktop.handle_event(mouse(1, 0, 0));
+        assert_eq!(
+            desktop.handle_event(mouse(0, 0, 0)),
+            DesktopAction::FileRequested
+        );
+        let file = desktop.requested_file().unwrap();
+        assert_eq!(file.short_name, *b"README  TXT");
+        assert!(desktop.set_file_viewer(file, b"first line\r\nsecond line"));
+        assert!(desktop.viewer_open());
+        assert_eq!(desktop.viewer_title(), b"README.TXT");
+        assert_eq!(desktop.viewer_line(0), Some(b"first line".as_slice()));
+        assert_eq!(desktop.viewer_line(1), Some(b"second line".as_slice()));
+        assert_eq!(
+            desktop.handle_event(key(0x01, true, None)),
+            DesktopAction::ViewerClosed
+        );
+        assert!(!desktop.viewer_open());
+    }
+
+    #[test]
+    fn text_viewer_scrolls_and_rejects_binary_or_excessive_contents_atomically() {
+        let mut desktop = DesktopState::new(1280, 800);
+        let file = DesktopFileEntry {
+            short_name: *b"README  TXT",
+            attributes: 0x20,
+            size: 0,
+        };
+        let text = b"line 00\nline 01\nline 02\nline 03\nline 04\nline 05\nline 06\nline 07\nline 08\nline 09\nline 10\nline 11\nline 12";
+        assert!(desktop.set_file_viewer(file, text));
+        assert_eq!(desktop.viewer_line(10), Some(b"line 10".as_slice()));
+        assert_eq!(
+            desktop.handle_event(key(0x50, true, None)),
+            DesktopAction::ViewerScrolled
+        );
+        assert_eq!(desktop.viewer_line(0), Some(b"line 01".as_slice()));
+        assert!(!desktop.set_file_viewer(file, b"binary\0data"));
+        let too_many_lines = b"0\n1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n13\n14\n15\n16";
+        assert!(!desktop.set_file_viewer(file, too_many_lines));
+        assert!(desktop.viewer_open());
+        assert_eq!(desktop.viewer_line(0), Some(b"line 01".as_slice()));
     }
 
     #[test]

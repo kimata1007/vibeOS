@@ -36,6 +36,8 @@ pub unsafe fn render_desktop(fb: Framebuffer, state: &DesktopState) -> bool {
         let offset_y = window_y - 76;
         let title = if state.terminal_open() {
             b"Terminal".as_slice()
+        } else if state.viewer_open() {
+            state.viewer_title()
         } else {
             b"File Manager".as_slice()
         };
@@ -66,6 +68,32 @@ pub unsafe fn render_desktop(fb: Framebuffer, state: &DesktopState) -> bool {
                 input_y,
                 state.terminal_input(),
                 [241, 246, 252],
+                1,
+            );
+        } else if state.viewer_open() {
+            canvas.fill_rect(
+                window_x + 8,
+                window_y + 30,
+                panel_width.saturating_sub(16),
+                panel_height.saturating_sub(38),
+                [5, 10, 15],
+            );
+            for line_index in 0..11 {
+                if let Some(line) = state.viewer_line(line_index) {
+                    canvas.draw_text(
+                        window_x + 16,
+                        window_y + 42 + line_index as i32 * 18,
+                        line,
+                        [220, 232, 246],
+                        1,
+                    );
+                }
+            }
+            canvas.draw_text(
+                window_x + 16,
+                window_y + panel_height as i32 - 16,
+                b"Up/Down scroll  Esc close",
+                [130, 157, 183],
                 1,
             );
         } else {
