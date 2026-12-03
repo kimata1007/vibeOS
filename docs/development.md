@@ -11,7 +11,7 @@ bash scripts/build.sh
 bash scripts/run.sh
 ```
 
-Set `QEMU_FIRMWARE_DIR` if the firmware is not in Homebrew's default directory. The scripts stage a FAT boot volume under build/esp, without writing physical disks.
+Set `QEMU_FIRMWARE_DIR` if the firmware is not in Homebrew's default directory. The build compiles a minimal static user ELF and stages it at `build/esp/USER/INIT.ELF`; the scripts stage a FAT boot volume under build/esp without writing physical disks.
 
 ## Boot sequence
 
@@ -54,7 +54,7 @@ The current baseline is the merged framebuffer handoff (PR #7). There are no ope
 | 21b | Ring-3 transition, kernel interrupt stack, and syscall gate | GDT/TSS, IDT, user-page mapping (PR #44) | PR #45 open; CI passed |
 | 21c | ELF64 user image validation | User mode and bounded ELF parsing | PR #46 open; CI passed |
 | 21d | ELF64 PT_LOAD image mapping and BSS initialization | ELF validation (PR #46), user-page mapping | PR #47 open; CI passed |
-| 21e | FAT16 user program loading and execution | ELF loading, FAT16 file reads, ring-3 exit syscall | Planned |
+| 21e | FAT16 user program loading and execution | ELF loading (PR #47), FAT16 file reads, ring-3 exit syscall | PR #48 open; CI passed |
 | 22 | Task state and context switching | GDT/TSS, IDT, kernel stacks | Planned |
 | 23 | Timer-driven scheduler | Tasks, timer, interrupt-safe switching | Planned |
 | 24 | System call ABI and process lifecycle | User mode, scheduler, process address spaces | Planned |
@@ -145,3 +145,5 @@ PR #45 adds an actual ring-3 transition and one-shot exit syscall. It installs a
 PR #46 adds host-testable validation for static ELF64 x86-64 user images. It checks the ELF header, program-header table, bounded non-overlapping PT_LOAD regions, file ranges, permissions, alignment, and executable entry point. Dynamic linking, interpreters, and TLS are rejected. All 47 host tests, both target builds, both Clippy checks, and rustfmt passed. QEMU boot, ring-3 exit, AHCI/FAT16 mount, and EFI file-read regression passed. The parser returns a fixed-capacity load plan and does not yet map segments or execute an ELF. GitHub Actions run #66 passed on parser implementation commit `5c7c122`; later PR revisions are rechecked.
 
 PR #47 extends the restricted ELF path to materialize PT_LOAD pages, copy file-backed bytes, zero BSS and padding, map permissions, create an initial user stack, and reclaim mapped frames after the one-shot exit syscall. The parser caps an image at 256 load pages and reserves a separate stack page. Fifty-one host tests, target builds, both Clippy checks, formatting, and `git diff --check` passed locally. QEMU 11.1.3 with OVMF/q35/TCG ran a synthetic static ELF through ring 3 and observed syscall exit; the AHCI/FAT16 boot regression also passed. The loader still uses an in-memory test ELF; reading an application from FAT16 and the general process/address-space lifecycle remain future work. GitHub Actions run #68 passed on implementation commit `db79101`; the documentation update is rechecked separately.
+
+PR #48 builds a small static x86-64 user ELF and places it at `USER/INIT.ELF` in the QEMU FAT volume. The kernel reads that path through the AHCI-backed FAT16 implementation and passes the file bytes to the bounded ELF loader from PR #47. Local build and user-app Clippy passed; 51 host tests passed. QEMU 11.1.3 with OVMF/q35/TCG read the 4,632-byte file and logged `FAT16 user ELF entered ring 3 and exited`; the existing AHCI, EFI file-read, PIT, ring-3, and framebuffer checks also passed. GitHub Actions run #70 passed on implementation commit `7d19591`; the documentation update is rechecked separately. The sample app only invokes the exit syscall; user application I/O, process isolation, and general lifecycle management remain future work.

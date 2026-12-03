@@ -1,0 +1,12 @@
+[package]
+name = "vibeos-user-app"
+version = "0.0.1"
+edition = "2024"
+
+[[bin]]
+name = "init"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]

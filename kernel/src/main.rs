@@ -346,6 +346,22 @@ fn inspect_fat16_root(
                     logger::error(format_args!("FAT16 bootloader file read failed: {error:?}"))
                 }
             }
+
+            let user_path = [*b"USER       ", *b"INIT    ELF"];
+            let mut user_file = alloc::vec![0; 128 * 1024];
+            match filesystem.read_file(&user_path, &mut user_file) {
+                Ok(length) => {
+                    logger::info(format_args!(
+                        "FAT16 user ELF read: USER/INIT.ELF bytes={length}"
+                    ));
+                    if user_loader::run_user_elf(&user_file[..length]) {
+                        logger::info(format_args!("FAT16 user ELF entered ring 3 and exited"));
+                    } else {
+                        logger::error(format_args!("FAT16 user ELF load or execution failed"));
+                    }
+                }
+                Err(error) => logger::error(format_args!("FAT16 user ELF read failed: {error:?}")),
+            }
         }
         Err(error) => logger::error(format_args!("FAT16 filesystem remount failed: {error:?}")),
     }

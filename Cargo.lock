@@ -12,3 +12,7 @@ dependencies = [
 [[package]]
 name = "vibeos-kernel"
 version = "0.0.1"
+
+[[package]]
+name = "vibeos-user-app"
+version = "0.0.1"
