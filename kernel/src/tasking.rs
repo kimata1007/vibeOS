@@ -2,7 +2,7 @@
 use core::{
     arch::global_asm,
     mem::size_of,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 
 use vibeos_kernel::task::{TaskState, TaskTable};
@@ -19,6 +19,10 @@ static mut CONTEXT_RSP: [u64; TASK_COUNT + 1] = [0; TASK_COUNT + 1];
 static mut TASK_TABLE: TaskTable<TASK_COUNT> = TaskTable::new();
 static TASK_STARTS: [AtomicUsize; TASK_COUNT] = [const { AtomicUsize::new(0) }; TASK_COUNT];
 static TASK_RESUMES: [AtomicUsize; TASK_COUNT] = [const { AtomicUsize::new(0) }; TASK_COUNT];
+static TASK_PROGRESS: [AtomicU64; TASK_COUNT] = [const { AtomicU64::new(0) }; TASK_COUNT];
+static PREEMPTIVE_TASKS: AtomicBool = AtomicBool::new(false);
+static SCHEDULER_ENABLED: AtomicBool = AtomicBool::new(false);
+static SCHEDULER_STOP_TICK: AtomicU64 = AtomicU64::new(0);
 
 global_asm!(
     ".section .text",
@@ -111,6 +115,15 @@ extern "C" fn vibeos_task_entry(task: usize) {
         halt_forever();
     }
     TASK_STARTS[task].fetch_add(1, Ordering::Relaxed);
+    if PREEMPTIVE_TASKS.load(Ordering::Relaxed) {
+        // SAFETY: the new task was entered from a timer interrupt with IF clear;
+        // its dedicated stack and scheduler state are initialized.
+        unsafe { core::arch::asm!("sti", options(nomem, nostack)) };
+        loop {
+            TASK_PROGRESS[task].fetch_add(1, Ordering::Relaxed);
+            core::hint::spin_loop();
+        }
+    }
     if unsafe { task_table_mut() }.yield_current().is_err() {
         halt_forever();
     }
@@ -125,6 +138,73 @@ extern "C" fn vibeos_task_entry(task: usize) {
     // lets the boot code dispatch the next task or complete the smoke test.
     unsafe { vibeos_context_switch(context_rsp(task + 1), context_rsp(0)) };
     halt_forever();
+}
+
+/// Prepare two busy kernel tasks for timer-driven preemption until the target tick.
+///
+/// # Safety
+/// Call once before enabling interrupts, after tasking globals are idle and the PIT callback is installed.
+pub unsafe fn start_preemptive_smoke(stop_tick: u64) -> Result<(), vibeos_kernel::task::TaskError> {
+    let table = unsafe { task_table_mut() };
+    table.reset();
+    table.create()?;
+    table.create()?;
+    for task in 0..TASK_COUNT {
+        // SAFETY: boot code serializes setup and task indices are bounded.
+        unsafe { initialize_task_stack(task) };
+        TASK_PROGRESS[task].store(0, Ordering::Relaxed);
+        TASK_STARTS[task].store(0, Ordering::Relaxed);
+    }
+    PREEMPTIVE_TASKS.store(true, Ordering::Relaxed);
+    SCHEDULER_STOP_TICK.store(stop_tick, Ordering::Relaxed);
+    SCHEDULER_ENABLED.store(true, Ordering::Release);
+    Ok(())
+}
+
+/// Switch to the next ready task from a post-EOI PIT callback.
+///
+/// # Safety
+/// Called on the single boot CPU after PIC EOI, with IF clear and initialized task stacks.
+pub unsafe fn schedule_on_timer_tick(tick: u64) {
+    if !SCHEDULER_ENABLED.load(Ordering::Acquire) {
+        return;
+    }
+    let (previous, next, stop) = {
+        let table = unsafe { task_table_mut() };
+        let previous = table.current();
+        if tick >= SCHEDULER_STOP_TICK.load(Ordering::Relaxed) {
+            table.reset();
+            (previous, None, true)
+        } else {
+            let next = match previous {
+                Some(_) => table.preempt_current(),
+                None => table.dispatch_next(),
+            };
+            (previous, next.ok(), false)
+        }
+    };
+
+    if stop {
+        SCHEDULER_ENABLED.store(false, Ordering::Release);
+        PREEMPTIVE_TASKS.store(false, Ordering::Relaxed);
+        let old_context = previous.map_or(0, |task| task.index() + 1);
+        // SAFETY: context zero is the boot IRQ frame saved on the first timer switch.
+        unsafe { vibeos_context_switch(context_rsp(old_context), context_rsp(0)) };
+        return;
+    }
+    let Some(next) = next else {
+        SCHEDULER_ENABLED.store(false, Ordering::Release);
+        return;
+    };
+    let old_context = previous.map_or(0, |task| task.index() + 1);
+    // SAFETY: PIC EOI was sent, IF is clear, and both context slots are valid.
+    unsafe { vibeos_context_switch(context_rsp(old_context), context_rsp(next.index() + 1)) };
+}
+
+pub fn preemptive_smoke_passed() -> bool {
+    TASK_PROGRESS
+        .iter()
+        .all(|counter| counter.load(Ordering::Relaxed) != 0)
 }
 
 fn halt_forever() -> ! {

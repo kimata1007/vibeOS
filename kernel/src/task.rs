@@ -101,6 +101,13 @@ impl<const N: usize> TaskTable<N> {
         self.dispatch_next()
     }
 
+    pub fn preempt_current(&mut self) -> Result<TaskId, TaskError> {
+        let current = self.current.ok_or(TaskError::NoRunningTask)?;
+        self.states[current.0] = TaskState::Ready;
+        self.current = None;
+        self.dispatch_next()
+    }
+
     pub fn block_current(&mut self) -> Result<TaskId, TaskError> {
         let current = self.current.ok_or(TaskError::NoRunningTask)?;
         self.states[current.0] = TaskState::Blocked;
@@ -145,6 +152,18 @@ mod tests {
         assert_eq!(tasks.current(), Some(second));
         assert_eq!(tasks.state(first), Ok(TaskState::Ready));
         assert_eq!(tasks.state(second), Ok(TaskState::Running));
+    }
+
+    #[test]
+    fn preempts_running_task_and_selects_the_next_ready_task() {
+        let mut tasks = TaskTable::<2>::new();
+        let first = tasks.create().unwrap();
+        let second = tasks.create().unwrap();
+        assert_eq!(tasks.dispatch_next(), Ok(first));
+        assert_eq!(tasks.preempt_current(), Ok(second));
+        assert_eq!(tasks.state(first), Ok(TaskState::Ready));
+        assert_eq!(tasks.state(second), Ok(TaskState::Running));
+        assert_eq!(tasks.preempt_current(), Ok(first));
     }
 
     #[test]

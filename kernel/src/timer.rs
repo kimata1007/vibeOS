@@ -52,6 +52,8 @@ pub unsafe fn initialize(frequency_hz: u32) -> Result<(), TimerError> {
     unsafe {
         interrupts::register_irq(IRQ0_VECTOR_LINE, pit_irq_handler)
             .map_err(TimerError::IrqRegistration)?;
+        interrupts::register_irq_post_eoi(IRQ0_VECTOR_LINE, scheduler_irq_handler)
+            .map_err(TimerError::IrqRegistration)?;
     }
     Ok(())
 }
@@ -79,4 +81,9 @@ pub fn ticks() -> u64 {
 
 extern "C" fn pit_irq_handler() {
     TICKS.fetch_add(1, Ordering::Relaxed);
+}
+
+extern "C" fn scheduler_irq_handler() {
+    // SAFETY: this hook runs after PIC EOI and switches only initialized kernel task contexts.
+    unsafe { crate::tasking::schedule_on_timer_tick(ticks()) };
 }

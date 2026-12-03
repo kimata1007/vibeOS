@@ -205,16 +205,28 @@ extern "C" fn kernel_main(info: *const vibeos_kernel::BootInfo) -> ! {
     }
 
     // SAFETY: the IDT and PIC are active, the kernel owns the PIT ports, and
-    // the IRQ0 callback only updates an atomic counter.
+    // initialization completes before CPU interrupts are enabled.
     match unsafe { timer::initialize(100) } {
         Ok(()) => {
-            // SAFETY: the registered IRQ0 callback is interrupt-safe and does not allocate.
+            let stop_tick = timer::ticks() + 10;
+            // SAFETY: PIT callbacks are registered and IF remains clear during scheduler setup.
+            if let Err(error) = unsafe { tasking::start_preemptive_smoke(stop_tick) } {
+                logger::error(format_args!("Preemptive scheduler setup failed: {error:?}"));
+            }
+            // SAFETY: all registered handlers and task stacks are ready.
             unsafe { timer::enable_interrupts() };
-            timer::wait_for_ticks(10);
+            timer::wait_for_ticks(stop_tick);
             logger::info(format_args!(
                 "PIT hardware IRQ0 verified: {} ticks",
                 timer::ticks()
             ));
+            if tasking::preemptive_smoke_passed() {
+                logger::info(format_args!("PIT preemptive task scheduler verified"));
+            } else {
+                logger::error(format_args!(
+                    "PIT preemptive task scheduler smoke test failed"
+                ));
+            }
             let pending = keyboard::pop_scancode().is_some();
             logger::info(format_args!(
                 "Keyboard queue status: pending={pending}, dropped={}",

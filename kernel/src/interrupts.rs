@@ -103,6 +103,7 @@ static mut DOUBLE_FAULT_STACK: DoubleFaultStack = DoubleFaultStack([0; 16 * 1024
 static mut SYSCALL_KERNEL_STACK: SyscallKernelStack =
     SyscallKernelStack([0; SYSCALL_KERNEL_STACK_SIZE]);
 static mut IRQ_HANDLERS: [Option<IrqHandler>; IRQ_COUNT] = [None; IRQ_COUNT];
+static mut IRQ_POST_EOI_HANDLERS: [Option<IrqHandler>; IRQ_COUNT] = [None; IRQ_COUNT];
 static IRQ_SMOKE_COUNT: AtomicUsize = AtomicUsize::new(0);
 static USER_SYSCALL_COUNT: AtomicUsize = AtomicUsize::new(0);
 
@@ -543,6 +544,33 @@ pub unsafe fn unregister_irq(irq: usize) -> Result<(), pic::PicError> {
     let handlers = ptr::addr_of_mut!(IRQ_HANDLERS).cast::<Option<IrqHandler>>();
     // SAFETY: IRQ number is in range and the caller serializes updates.
     unsafe { handlers.add(irq).write(None) };
+    let post_handlers = ptr::addr_of_mut!(IRQ_POST_EOI_HANDLERS).cast::<Option<IrqHandler>>();
+    // SAFETY: IRQ number is in range and the caller serializes updates.
+    unsafe { post_handlers.add(irq).write(None) };
+    Ok(())
+}
+
+/// Register an IRQ callback that runs after the controller end-of-interrupt signal.
+///
+/// # Safety
+/// The primary IRQ handler must already be registered. The callback must be safe
+/// with interrupts disabled and may switch task contexts. Registration must be serialized.
+pub unsafe fn register_irq_post_eoi(irq: usize, handler: IrqHandler) -> Result<(), pic::PicError> {
+    if irq >= IRQ_COUNT || irq == 2 {
+        return Err(pic::PicError::InvalidIrq);
+    }
+    let handlers = ptr::addr_of!(IRQ_HANDLERS).cast::<Option<IrqHandler>>();
+    // SAFETY: IRQ number is bounded and registration is serialized.
+    if unsafe { ptr::read(handlers.add(irq)) }.is_none() {
+        return Err(pic::PicError::NotInitialized);
+    }
+    let post_handlers = ptr::addr_of_mut!(IRQ_POST_EOI_HANDLERS).cast::<Option<IrqHandler>>();
+    // SAFETY: IRQ number is bounded and registration is serialized.
+    if unsafe { ptr::read(post_handlers.add(irq)) }.is_some() {
+        return Err(pic::PicError::AlreadyRegistered);
+    }
+    // SAFETY: caller serializes updates and the callback runs only after the primary handler.
+    unsafe { post_handlers.add(irq).write(Some(handler)) };
     Ok(())
 }
 
@@ -575,6 +603,11 @@ extern "C" fn vibeos_irq_dispatcher(frame: *const ExceptionFrame) {
     }
     // SAFETY: this vector was produced by a remapped PIC IRQ stub.
     unsafe { pic::end_of_interrupt(irq) };
+    let post_handlers = ptr::addr_of!(IRQ_POST_EOI_HANDLERS).cast::<Option<IrqHandler>>();
+    // SAFETY: irq was range-checked and registration is immutable while interrupts run.
+    if let Some(handler) = unsafe { ptr::read(post_handlers.add(irq)) } {
+        handler();
+    }
 }
 
 const _: () = assert!(size_of::<IdtEntry>() == 16);
