@@ -1,6 +1,7 @@
 ENTRY(_start)
 PHDRS {
     text PT_LOAD FLAGS(5);
+    data PT_LOAD FLAGS(6);
 }
 SECTIONS {
     . = 0x40000000;
@@ -9,5 +10,9 @@ SECTIONS {
         *(.text .text.*)
         *(.rodata .rodata.*)
     } :text
+    .bss 0x40001000 : {
+        *(.bss .bss.*)
+        *(COMMON)
+    } :data
     /DISCARD/ : { *(.eh_frame*) *(.comment*) }
 }

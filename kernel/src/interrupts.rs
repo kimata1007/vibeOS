@@ -6,8 +6,10 @@ use core::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-use crate::{gdt, logger, pic, user_loader, virtual_memory};
-use vibeos_kernel::syscall::{MAX_WRITE_BYTES, SYS_EXIT, SYS_WRITE, SYS_YIELD};
+use crate::{gdt, keyboard, logger, pic, user_loader, virtual_memory};
+use vibeos_kernel::syscall::{
+    MAX_READ_BYTES, MAX_WRITE_BYTES, SYS_EXIT, SYS_READ, SYS_WRITE, SYS_YIELD,
+};
 
 const EXCEPTION_COUNT: usize = 32;
 const IRQ_COUNT: usize = 16;
@@ -572,6 +574,34 @@ extern "C" fn vibeos_syscall_dispatcher(frame: *mut UserSyscallFrame) -> u64 {
             } else {
                 frame.rax = u64::MAX;
             }
+            0
+        }
+        SYS_READ => {
+            let Ok(length) = usize::try_from(frame.rsi) else {
+                frame.rax = u64::MAX;
+                return 0;
+            };
+            if length > MAX_READ_BYTES
+                || virtual_memory::validate_user_write_range(frame.rdi, length).is_err()
+            {
+                frame.rax = u64::MAX;
+                return 0;
+            }
+            let mut bytes = [0u8; MAX_READ_BYTES];
+            let mut count = 0;
+            while count < length {
+                let Some(byte) = keyboard::pop_ascii_byte() else {
+                    break;
+                };
+                bytes[count] = byte;
+                count += 1;
+            }
+            // SAFETY: the complete writable user range was checked before consuming keyboard input.
+            if unsafe { virtual_memory::copy_to_user(frame.rdi, &bytes[..count]) }.is_err() {
+                frame.rax = u64::MAX;
+                return 0;
+            }
+            frame.rax = count as u64;
             0
         }
         _ => {
