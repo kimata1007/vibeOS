@@ -311,6 +311,9 @@ fn desktop_event_loop(
             ) {
                 reload_desktop_directory(state, disk.as_deref_mut(), action);
             }
+            if action == DesktopAction::FileRequested {
+                reload_desktop_file(state, disk.as_deref_mut());
+            }
             match action {
                 DesktopAction::TerminalOpened => {
                     logger::info(format_args!("Desktop terminal opened"))
@@ -333,6 +336,13 @@ fn desktop_event_loop(
                 DesktopAction::ParentDirectoryRequested => {
                     logger::info(format_args!("Desktop parent directory requested"))
                 }
+                DesktopAction::FileRequested => {
+                    logger::info(format_args!("Desktop file open requested"))
+                }
+                DesktopAction::ViewerClosed => {
+                    logger::info(format_args!("Desktop text viewer closed"))
+                }
+                DesktopAction::ViewerScrolled => {}
                 DesktopAction::WindowClosed => logger::info(format_args!("Desktop window closed")),
                 DesktopAction::None | DesktopAction::Redraw | DesktopAction::TerminalChanged => {}
             }
@@ -408,6 +418,45 @@ fn reload_desktop_directory(
     } else {
         logger::info(format_args!("Desktop directory loaded: entries={count}"));
     }
+}
+
+fn reload_desktop_file(state: &mut DesktopState, disk: Option<&mut ahci::AhciDisk>) {
+    const VIEWER_CAPACITY: usize = 640;
+    let Some(disk) = disk else {
+        logger::error(format_args!("File viewing requires an AHCI disk"));
+        return;
+    };
+    let Some(entry) = state.requested_file() else {
+        return;
+    };
+    let mut path = [[0u8; 11]; 9];
+    let parent = state.directory_path();
+    let path_len = parent.len();
+    if path_len == path.len() || entry.is_directory() {
+        return;
+    }
+    path[..path_len].copy_from_slice(parent);
+    path[path_len] = entry.short_name;
+    let device: &mut dyn vibeos_kernel::BlockDevice = disk;
+    let Ok(mut filesystem) = vibeos_kernel::Fat16::mount(device) else {
+        logger::error(format_args!("FAT16 remount failed while opening file"));
+        return;
+    };
+    let mut contents = [0u8; VIEWER_CAPACITY];
+    let length = match filesystem.read_file(&path[..path_len + 1], &mut contents) {
+        Ok(length) => length,
+        Err(error) => {
+            logger::error(format_args!("FAT16 file read failed: {error:?}"));
+            return;
+        }
+    };
+    if !state.set_file_viewer(entry, &contents[..length]) {
+        logger::error(format_args!(
+            "File is not bounded printable text or exceeds viewer capacity"
+        ));
+        return;
+    }
+    logger::info(format_args!("Desktop text file opened: bytes={length}"));
 }
 
 fn inspect_fat16_root(
