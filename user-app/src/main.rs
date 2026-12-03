@@ -11,6 +11,7 @@ global_asm!(
     "mov esi, 19",
     "mov eax, 1",
     "int 0x80",
+    "xor edi, edi",
     "xor eax, eax",
     "int 0x80",
     "ud2",
