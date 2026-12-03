@@ -16,6 +16,7 @@ mod mouse;
 mod pci;
 mod physical_memory;
 mod pic;
+mod tasking;
 mod timer;
 mod user_loader;
 mod virtual_memory;
@@ -192,6 +193,15 @@ extern "C" fn kernel_main(info: *const vibeos_kernel::BootInfo) -> ! {
         }
     } else {
         logger::error(format_args!("PCI AHCI controller not found"));
+    }
+
+    // SAFETY: heap/page tables are initialized and this early smoke test runs before IF is set.
+    if unsafe { tasking::context_switch_smoke_test() } {
+        logger::info(format_args!("Cooperative task context switching verified"));
+    } else {
+        logger::error(format_args!(
+            "Cooperative task context switching smoke test failed"
+        ));
     }
 
     // SAFETY: the IDT and PIC are active, the kernel owns the PIT ports, and
