@@ -37,7 +37,7 @@ pub unsafe fn render_desktop(fb: Framebuffer, state: &DesktopState) -> bool {
         let title = if state.terminal_open() {
             b"Terminal".as_slice()
         } else {
-            b"VibeOS Desktop".as_slice()
+            b"File Manager".as_slice()
         };
         canvas.draw_window_frame(window_x, window_y, panel_width, panel_height, title);
         if state.terminal_open() {
@@ -72,15 +72,8 @@ pub unsafe fn render_desktop(fb: Framebuffer, state: &DesktopState) -> bool {
             canvas.draw_text(
                 42 + offset_x,
                 112 + offset_y,
-                b"Framebuffer graphics",
+                b"ROOT DIRECTORY",
                 [230, 238, 248],
-                2,
-            );
-            canvas.draw_text(
-                42 + offset_x,
-                134 + offset_y,
-                b"2D primitives and 8x8 bitmap font",
-                [155, 177, 199],
                 1,
             );
             canvas.draw_button(
@@ -93,7 +86,7 @@ pub unsafe fn render_desktop(fb: Framebuffer, state: &DesktopState) -> bool {
             );
             let search_text = state.search_text();
             let placeholder = if search_text.is_empty() {
-                b"Type to search".as_slice()
+                b"Search root entries".as_slice()
             } else {
                 search_text
             };
@@ -106,60 +99,77 @@ pub unsafe fn render_desktop(fb: Framebuffer, state: &DesktopState) -> bool {
                 state.search_focused(),
             );
 
-            let tile_y = 204 + offset_y;
-            let tile_width = 72;
-            for (index, color) in [
-                [64, 196, 178],
-                [111, 168, 220],
-                [240, 176, 95],
-                [224, 107, 125],
-            ]
-            .iter()
-            .enumerate()
-            {
-                let x = 42 + offset_x + index as i32 * 86;
-                canvas.fill_rect(x, tile_y, tile_width, 34, *color);
-                canvas.stroke_rect(x, tile_y, tile_width, 34, [238, 244, 250]);
+            canvas.draw_text(42 + offset_x, 198 + offset_y, b"Name", [155, 177, 199], 1);
+            canvas.draw_text(350 + offset_x, 198 + offset_y, b"Type", [155, 177, 199], 1);
+            canvas.draw_text(450 + offset_x, 198 + offset_y, b"Size", [155, 177, 199], 1);
+            canvas.draw_line(
+                42 + offset_x,
+                214 + offset_y,
+                582 + offset_x,
+                214 + offset_y,
+                [64, 78, 96],
+            );
+            if state.file_count() == 0 {
+                canvas.draw_text(
+                    42 + offset_x,
+                    226 + offset_y,
+                    b"No FAT directory entries available",
+                    [192, 205, 220],
+                    1,
+                );
             }
-
-            canvas.draw_line(
-                42 + offset_x,
-                256 + offset_y,
-                246 + offset_x,
-                232 + offset_y,
-                [64, 196, 178],
-            );
-            canvas.draw_line(
-                42 + offset_x,
-                256 + offset_y,
-                246 + offset_x,
-                268 + offset_y,
-                [111, 168, 220],
-            );
-            canvas.draw_line(
-                42 + offset_x,
-                256 + offset_y,
-                246 + offset_x,
-                244 + offset_y,
-                [240, 176, 95],
-            );
-            canvas.draw_text(
-                42 + offset_x,
-                294 + offset_y,
-                b"Pixels | rectangles | clipped lines | text",
-                [192, 205, 220],
-                1,
-            );
-            canvas.draw_text(
-                42 + offset_x,
-                326 + offset_y,
-                state.status_text(),
-                [64, 196, 178],
-                1,
-            );
+            for index in 0..state.file_count().min(7) {
+                let Some(entry) = state.file_entry(index) else {
+                    continue;
+                };
+                let row_y = 226 + offset_y + index as i32 * 20;
+                let mut name = [0; 13];
+                canvas.draw_text(
+                    42 + offset_x,
+                    row_y,
+                    entry.format_name(&mut name),
+                    [230, 238, 248],
+                    1,
+                );
+                canvas.draw_text(
+                    350 + offset_x,
+                    row_y,
+                    if entry.is_directory() {
+                        b"Directory"
+                    } else {
+                        b"File"
+                    },
+                    [155, 177, 199],
+                    1,
+                );
+                if !entry.is_directory() {
+                    let mut size = [0; 10];
+                    canvas.draw_text(
+                        450 + offset_x,
+                        row_y,
+                        format_decimal(entry.size, &mut size),
+                        [155, 177, 199],
+                        1,
+                    );
+                }
+            }
         }
     }
     let (cursor_x, cursor_y) = state.cursor();
     canvas.draw_pointer_cursor(cursor_x, cursor_y);
     true
+}
+
+fn format_decimal(mut value: u32, output: &mut [u8; 10]) -> &[u8] {
+    let mut index = output.len();
+    if value == 0 {
+        output[index - 1] = b'0';
+        return &output[index - 1..];
+    }
+    while value != 0 && index != 0 {
+        index -= 1;
+        output[index] = b'0' + (value % 10) as u8;
+        value /= 10;
+    }
+    &output[index..]
 }

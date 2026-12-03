@@ -211,6 +211,14 @@ extern "C" fn kernel_main(info: *const vibeos_kernel::BootInfo) -> ! {
         Err(error) => logger::error(format_args!("PIT initialization failed: {error:?}")),
     }
 
+    let framebuffer = if !info.is_null() {
+        // SAFETY: BootInfo remains mapped after paging initialization and owns the boot framebuffer.
+        Some(unsafe { (*info).framebuffer })
+    } else {
+        None
+    };
+    let mut desktop = framebuffer.map(|fb| DesktopState::new(fb.width, fb.height));
+
     // SAFETY: boot is single-core; no other PCI configuration-space users exist yet.
     let (pci_count, ahci_controller) = unsafe { pci::enumerate_and_log() };
     logger::info(format_args!("PCI functions enumerated: {pci_count}"));
@@ -228,7 +236,7 @@ extern "C" fn kernel_main(info: *const vibeos_kernel::BootInfo) -> ! {
                 let mut registry = vibeos_kernel::BlockDeviceRegistry::<1>::new();
                 match registry.register(&mut disk) {
                     Ok(device_id) => match registry.get_mut(device_id) {
-                        Ok(device) => inspect_fat16_root(device, geometry),
+                        Ok(device) => inspect_fat16_root(device, geometry, desktop.as_mut()),
                         Err(error) => {
                             logger::error(format_args!("AHCI block lookup failed: {error:?}"))
                         }
@@ -260,13 +268,9 @@ extern "C" fn kernel_main(info: *const vibeos_kernel::BootInfo) -> ! {
     }
 
     // The loader stack and map remain reserved until the kernel no longer needs them.
-    let framebuffer = if !info.is_null() {
+    if !info.is_null() {
         logger::info(format_args!("VibeOS kernel entered after ExitBootServices"));
-        Some(unsafe { (*info).framebuffer })
-    } else {
-        None
-    };
-    let mut desktop = framebuffer.map(|fb| DesktopState::new(fb.width, fb.height));
+    }
     if let (Some(fb), Some(state)) = (framebuffer, desktop.as_ref()) {
         // SAFETY: BootInfo still owns the identity-mapped framebuffer and the kernel is its only writer.
         if unsafe { framebuffer::render_desktop(fb, state) } {
@@ -323,6 +327,7 @@ extern "C" fn kernel_main(info: *const vibeos_kernel::BootInfo) -> ! {
 fn inspect_fat16_root(
     device: &mut (dyn vibeos_kernel::BlockDevice + '_),
     geometry: vibeos_kernel::BlockGeometry,
+    mut desktop: Option<&mut DesktopState>,
 ) {
     if geometry.block_size() != 512 {
         logger::error(format_args!(
@@ -384,6 +389,10 @@ fn inspect_fat16_root(
                 break 'root;
             }
             if let Some(entry) = vibeos_kernel::parse_fat_directory_entry(entry) {
+                if let Some(state) = desktop.as_deref_mut() {
+                    let _ =
+                        state.add_file_entry(entry.short_name, entry.attributes, entry.file_size);
+                }
                 logger::info(format_args!(
                     "FAT16 root entry: name={:?}, attributes={:#04x}, cluster={}, size={}",
                     entry.short_name, entry.attributes, entry.first_cluster, entry.file_size
