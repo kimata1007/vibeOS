@@ -314,6 +314,9 @@ fn desktop_event_loop(
             if action == DesktopAction::FileRequested {
                 reload_desktop_file(state, disk.as_deref_mut());
             }
+            if action == DesktopAction::SaveRequested {
+                save_desktop_file(state, disk.as_deref_mut());
+            }
             match action {
                 DesktopAction::TerminalOpened => {
                     logger::info(format_args!("Desktop terminal opened"))
@@ -343,6 +346,16 @@ fn desktop_event_loop(
                     logger::info(format_args!("Desktop text viewer closed"))
                 }
                 DesktopAction::ViewerScrolled => {}
+                DesktopAction::EditorStarted => {
+                    logger::info(format_args!("Desktop text editor started"))
+                }
+                DesktopAction::EditorStopped => {
+                    logger::info(format_args!("Desktop text editor returned to viewer"))
+                }
+                DesktopAction::SaveRequested => {
+                    logger::info(format_args!("Desktop file save requested"))
+                }
+                DesktopAction::EditorChanged => {}
                 DesktopAction::WindowClosed => logger::info(format_args!("Desktop window closed")),
                 DesktopAction::None | DesktopAction::Redraw | DesktopAction::TerminalChanged => {}
             }
@@ -457,6 +470,46 @@ fn reload_desktop_file(state: &mut DesktopState, disk: Option<&mut ahci::AhciDis
         return;
     }
     logger::info(format_args!("Desktop text file opened: bytes={length}"));
+}
+
+fn save_desktop_file(state: &mut DesktopState, disk: Option<&mut ahci::AhciDisk>) {
+    let Some(disk) = disk else {
+        logger::error(format_args!("File saving requires an AHCI disk"));
+        return;
+    };
+    let mut path = [[0u8; 11]; 9];
+    let parent = state.directory_path();
+    let path_len = parent.len();
+    if path_len == path.len() {
+        return;
+    }
+    path[..path_len].copy_from_slice(parent);
+    let short_name = state.viewer_file_name();
+    path[path_len] = short_name;
+    let mut contents = [0u8; 640];
+    let length = state.editor_contents().len();
+    contents[..length].copy_from_slice(state.editor_contents());
+    let device: &mut dyn vibeos_kernel::BlockDevice = disk;
+    let Ok(mut filesystem) = vibeos_kernel::Fat16::mount(device) else {
+        logger::error(format_args!("FAT16 remount failed while saving file"));
+        return;
+    };
+    if let Err(error) = filesystem.replace_file(&path[..path_len + 1], &contents[..length]) {
+        logger::error(format_args!("FAT16 file replacement failed: {error:?}"));
+        return;
+    }
+    let entry = vibeos_kernel::desktop::DesktopFileEntry {
+        short_name,
+        attributes: 0x20,
+        size: length as u32,
+    };
+    if state.set_file_viewer(entry, &contents[..length]) {
+        logger::info(format_args!("Desktop file saved: bytes={length}"));
+    } else {
+        logger::error(format_args!(
+            "Saved file cannot be displayed in the text viewer"
+        ));
+    }
 }
 
 fn inspect_fat16_root(

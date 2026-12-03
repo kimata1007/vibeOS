@@ -89,10 +89,25 @@ pub unsafe fn render_desktop(fb: Framebuffer, state: &DesktopState) -> bool {
                     );
                 }
             }
+            if let Some((line, column)) = state.editor_cursor_position() {
+                let cursor_x = window_x + 16 + column as i32 * 8;
+                let cursor_y = window_y + 42 + line as i32 * 18;
+                canvas.draw_line(
+                    cursor_x,
+                    cursor_y + 1,
+                    cursor_x,
+                    cursor_y + 14,
+                    [96, 214, 188],
+                );
+            }
             canvas.draw_text(
                 window_x + 16,
                 window_y + panel_height as i32 - 16,
-                b"Up/Down scroll  Esc close",
+                if state.editor_open() {
+                    b"F5 save  Esc viewer".as_slice()
+                } else {
+                    b"F2 edit  Up/Down scroll  Esc close".as_slice()
+                },
                 [130, 157, 183],
                 1,
             );
