@@ -13,7 +13,12 @@ type UserMapping = (u64, u64);
 /// Load a small in-memory ELF into user pages, enter ring 3, then reclaim its pages.
 pub fn ring3_elf_smoke_test() -> bool {
     let file = synthetic_exit_elf();
-    let Ok(image) = parse_user_elf(&file) else {
+    run_user_elf(&file)
+}
+
+/// Load and execute one validated ELF image in the shared, one-shot user mapping.
+pub fn run_user_elf(file: &[u8]) -> bool {
+    let Ok(image) = parse_user_elf(file) else {
         return false;
     };
     let mut mappings = Vec::with_capacity(MAX_LOAD_PAGES + 1);
@@ -32,7 +37,7 @@ pub fn ring3_elf_smoke_test() -> bool {
             };
             let page =
                 unsafe { core::slice::from_raw_parts_mut(frame as *mut u8, PAGE_SIZE as usize) };
-            if fill_load_page(&file, segment, page_address, page).is_err() {
+            if fill_load_page(file, segment, page_address, page).is_err() {
                 // SAFETY: the frame is exclusively owned and remains unmapped.
                 let _ = unsafe { physical_memory::free_frame(frame) };
                 reclaim_mappings(&mut mappings);
