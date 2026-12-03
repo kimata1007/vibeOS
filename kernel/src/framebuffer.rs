@@ -67,3 +67,27 @@ pub unsafe fn render(fb: Framebuffer) -> bool {
     );
     true
 }
+
+/// Redraw the desktop scene and overlay a clipped mouse pointer.
+///
+/// # Safety
+/// The framebuffer must be writable, identity-mapped, and owned exclusively by the kernel.
+pub unsafe fn render_with_pointer_cursor(fb: Framebuffer, x: i32, y: i32) -> bool {
+    // SAFETY: forwarded from this function's caller.
+    if !unsafe { render(fb) } {
+        return false;
+    }
+    let format = if fb.format == 0 {
+        PixelFormat::Rgb
+    } else {
+        PixelFormat::Bgr
+    };
+    let pixel_count = fb.size / core::mem::size_of::<u32>();
+    // SAFETY: the caller guarantees exclusive writable access to the validated framebuffer.
+    let pixels = unsafe { core::slice::from_raw_parts_mut(fb.base as *mut u32, pixel_count) };
+    let Some(mut canvas) = Canvas::new(pixels, fb.width, fb.height, fb.stride, format) else {
+        return false;
+    };
+    canvas.draw_pointer_cursor(x, y);
+    true
+}
