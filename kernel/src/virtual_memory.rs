@@ -606,6 +606,99 @@ pub unsafe fn copy_from_user(
     Ok(())
 }
 
+/// Copy bytes to user memory only when every touched page is user-writable.
+///
+/// # Safety
+/// Call with interrupts disabled on this single-core implementation so another
+/// execution context cannot unmap the verified pages before they are copied.
+pub unsafe fn copy_to_user(destination: u64, source: &[u8]) -> Result<(), VirtualMemoryError> {
+    validate_user_write_range(destination, source.len())?;
+    if source.is_empty() {
+        return Ok(());
+    }
+
+    // SAFETY: every destination page was verified user-writable; caller prevents
+    // concurrent unmapping while IF is clear and source is kernel-owned.
+    unsafe { ptr::copy_nonoverlapping(source.as_ptr(), destination as *mut u8, source.len()) };
+    Ok(())
+}
+
+/// Validate a destination range before consuming input intended for user memory.
+pub fn validate_user_write_range(
+    destination: u64,
+    length: usize,
+) -> Result<(), VirtualMemoryError> {
+    if length == 0 {
+        return Ok(());
+    }
+    validate_user_range(destination, length).map_err(|_| VirtualMemoryError::InvalidUserRange)?;
+    let end = destination
+        .checked_add(length as u64)
+        .ok_or(VirtualMemoryError::InvalidUserRange)?;
+    let mut page_address = destination & !((PAGE_SIZE as u64) - 1);
+    let last_page = (end - 1) & !((PAGE_SIZE as u64) - 1);
+    loop {
+        // SAFETY: helper bounds table indices and verifies user-writable entries.
+        if !unsafe { is_user_page_writable(page_address)? } {
+            return Err(VirtualMemoryError::InvalidUserRange);
+        }
+        if page_address == last_page {
+            break;
+        }
+        page_address = page_address
+            .checked_add(PAGE_SIZE as u64)
+            .ok_or(VirtualMemoryError::InvalidUserRange)?;
+    }
+    Ok(())
+}
+
+/// Verify the active address space grants user write permission to this page.
+unsafe fn is_user_page_writable(virtual_address: u64) -> Result<bool, VirtualMemoryError> {
+    if virtual_address >= MAPPED_BYTES
+        || !virtual_address.is_multiple_of(PAGE_SIZE as u64)
+        || !unsafe { ptr::addr_of!(INITIALIZED).read() }
+    {
+        return Ok(false);
+    }
+    // SAFETY: active page tables reside in the identity map and indices are bounded.
+    let root = unsafe { current_root()? } & PAGE_ADDRESS_MASK;
+    let pml4 = root as *mut u64;
+    let pml4_index = ((virtual_address >> 39) & 0x1ff) as usize;
+    let pdpt_index = ((virtual_address >> 30) & 0x1ff) as usize;
+    let pd_index = ((virtual_address >> 21) & 0x1ff) as usize;
+    let pt_index = ((virtual_address >> 12) & 0x1ff) as usize;
+
+    // SAFETY: index is bounded and the present entry points to a resident table.
+    let pml4_entry = unsafe { ptr::read_volatile(pml4.add(pml4_index)) };
+    if pml4_entry & (PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER)
+        != (PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER)
+    {
+        return Ok(false);
+    }
+    let pdpt = (pml4_entry & PAGE_ADDRESS_MASK) as *mut u64;
+    // SAFETY: the present user PML4 entry points to a resident PDPT.
+    let pdpt_entry = unsafe { ptr::read_volatile(pdpt.add(pdpt_index)) };
+    if pdpt_entry & (PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER)
+        != (PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER)
+    {
+        return Ok(false);
+    }
+    let directory = (pdpt_entry & PAGE_ADDRESS_MASK) as *mut u64;
+    // SAFETY: the present user PDPT entry points to a resident page directory.
+    let directory_entry = unsafe { ptr::read_volatile(directory.add(pd_index)) };
+    if directory_entry & (PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER)
+        != (PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER)
+        || directory_entry & PAGE_SIZE_FLAG != 0
+    {
+        return Ok(false);
+    }
+    let table = (directory_entry & PAGE_ADDRESS_MASK) as *mut u64;
+    // SAFETY: the present PDE points to a resident page table.
+    let leaf = unsafe { ptr::read_volatile(table.add(pt_index)) };
+    Ok(leaf & (PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER)
+        == (PAGE_PRESENT | PAGE_WRITABLE | PAGE_USER))
+}
+
 unsafe fn is_user_page_mapped(virtual_address: u64) -> Result<bool, VirtualMemoryError> {
     if virtual_address >= MAPPED_BYTES
         || !virtual_address.is_multiple_of(PAGE_SIZE as u64)

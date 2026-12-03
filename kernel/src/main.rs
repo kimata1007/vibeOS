@@ -162,6 +162,53 @@ extern "C" fn kernel_main(info: *const vibeos_kernel::BootInfo) -> ! {
         Err(error) => logger::error(format_args!("PS/2 mouse initialization failed: {error:?}")),
     }
 
+    // SAFETY: heap/page tables are initialized; no user or kernel tasks are active yet.
+    if unsafe { tasking::context_switch_smoke_test() } {
+        logger::info(format_args!("Cooperative task context switching verified"));
+    } else {
+        logger::error(format_args!(
+            "Cooperative task context switching smoke test failed"
+        ));
+    }
+
+    // Enable keyboard and timer IRQs before loading user programs so SYS_READ can
+    // observe PS/2 input while ring 3 is running.
+    // SAFETY: the IDT and PIC are active, the kernel owns the PIT ports, and
+    // initialization completes before CPU interrupts are enabled.
+    match unsafe { timer::initialize(100) } {
+        Ok(()) => {
+            let stop_tick = timer::ticks() + 10;
+            // SAFETY: PIT callbacks are registered and IF remains clear during scheduler setup.
+            if let Err(error) = unsafe { tasking::start_preemptive_smoke(stop_tick) } {
+                logger::error(format_args!("Preemptive scheduler setup failed: {error:?}"));
+            }
+            // SAFETY: all registered handlers and task stacks are ready.
+            unsafe { timer::enable_interrupts() };
+            timer::wait_for_ticks(stop_tick);
+            logger::info(format_args!(
+                "PIT hardware IRQ0 verified: {} ticks",
+                timer::ticks()
+            ));
+            if tasking::preemptive_smoke_passed() {
+                logger::info(format_args!("PIT preemptive task scheduler verified"));
+            } else {
+                logger::error(format_args!(
+                    "PIT preemptive task scheduler smoke test failed"
+                ));
+            }
+            logger::info(format_args!(
+                "Keyboard input queue ready: pending={}, dropped={}",
+                keyboard::pending_scancodes(),
+                keyboard::dropped_scancodes()
+            ));
+            logger::info(format_args!(
+                "Mouse input bytes dropped: {}",
+                mouse::dropped_bytes()
+            ));
+        }
+        Err(error) => logger::error(format_args!("PIT initialization failed: {error:?}")),
+    }
+
     // SAFETY: boot is single-core; no other PCI configuration-space users exist yet.
     let (pci_count, ahci_controller) = unsafe { pci::enumerate_and_log() };
     logger::info(format_args!("PCI functions enumerated: {pci_count}"));
@@ -193,51 +240,6 @@ extern "C" fn kernel_main(info: *const vibeos_kernel::BootInfo) -> ! {
         }
     } else {
         logger::error(format_args!("PCI AHCI controller not found"));
-    }
-
-    // SAFETY: heap/page tables are initialized and this early smoke test runs before IF is set.
-    if unsafe { tasking::context_switch_smoke_test() } {
-        logger::info(format_args!("Cooperative task context switching verified"));
-    } else {
-        logger::error(format_args!(
-            "Cooperative task context switching smoke test failed"
-        ));
-    }
-
-    // SAFETY: the IDT and PIC are active, the kernel owns the PIT ports, and
-    // initialization completes before CPU interrupts are enabled.
-    match unsafe { timer::initialize(100) } {
-        Ok(()) => {
-            let stop_tick = timer::ticks() + 10;
-            // SAFETY: PIT callbacks are registered and IF remains clear during scheduler setup.
-            if let Err(error) = unsafe { tasking::start_preemptive_smoke(stop_tick) } {
-                logger::error(format_args!("Preemptive scheduler setup failed: {error:?}"));
-            }
-            // SAFETY: all registered handlers and task stacks are ready.
-            unsafe { timer::enable_interrupts() };
-            timer::wait_for_ticks(stop_tick);
-            logger::info(format_args!(
-                "PIT hardware IRQ0 verified: {} ticks",
-                timer::ticks()
-            ));
-            if tasking::preemptive_smoke_passed() {
-                logger::info(format_args!("PIT preemptive task scheduler verified"));
-            } else {
-                logger::error(format_args!(
-                    "PIT preemptive task scheduler smoke test failed"
-                ));
-            }
-            let pending = keyboard::pop_scancode().is_some();
-            logger::info(format_args!(
-                "Keyboard queue status: pending={pending}, dropped={}",
-                keyboard::dropped_scancodes()
-            ));
-            logger::info(format_args!(
-                "Mouse input bytes dropped: {}",
-                mouse::dropped_bytes()
-            ));
-        }
-        Err(error) => logger::error(format_args!("PIT initialization failed: {error:?}")),
     }
 
     if ring3_syscall_smoke_test() {

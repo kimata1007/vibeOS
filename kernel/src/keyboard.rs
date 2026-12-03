@@ -9,6 +9,7 @@ const QUEUE_CAPACITY: usize = 64;
 const POLL_LIMIT: usize = 100_000;
 
 static mut SCANCODE_QUEUE: [u8; QUEUE_CAPACITY] = [0; QUEUE_CAPACITY];
+static mut KEY_DECODER: Option<vibeos_kernel::Set1Decoder> = None;
 static QUEUE_HEAD: AtomicUsize = AtomicUsize::new(0);
 static QUEUE_TAIL: AtomicUsize = AtomicUsize::new(0);
 static QUEUE_DROPPED: AtomicUsize = AtomicUsize::new(0);
@@ -70,8 +71,29 @@ pub fn pop_scancode() -> Option<u8> {
     Some(byte)
 }
 
+/// Return the next printable ASCII key press, ignoring releases and non-text keys.
+pub fn pop_ascii_byte() -> Option<u8> {
+    while let Some(scancode) = pop_scancode() {
+        // SAFETY: syscall dispatch is serialized with interrupts disabled on the single CPU.
+        let decoder = unsafe { &mut *core::ptr::addr_of_mut!(KEY_DECODER) };
+        let event = decoder
+            .get_or_insert_with(vibeos_kernel::Set1Decoder::default)
+            .feed(scancode);
+        if let Some(byte) = event.and_then(|event| event.ascii) {
+            return Some(byte);
+        }
+    }
+    None
+}
+
 pub fn dropped_scancodes() -> usize {
     QUEUE_DROPPED.load(Ordering::Relaxed)
+}
+
+pub fn pending_scancodes() -> usize {
+    let head = QUEUE_HEAD.load(Ordering::Acquire);
+    let tail = QUEUE_TAIL.load(Ordering::Acquire);
+    (head + QUEUE_CAPACITY - tail) % QUEUE_CAPACITY
 }
 
 extern "C" fn keyboard_irq_handler() {
