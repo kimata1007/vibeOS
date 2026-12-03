@@ -5,7 +5,7 @@ extern crate alloc;
 
 use alloc::{boxed::Box, vec::Vec};
 use core::{arch::global_asm, panic::PanicInfo};
-use vibeos_kernel::input::InputEvent;
+use vibeos_kernel::desktop::{DesktopAction, DesktopState};
 
 mod ahci;
 mod framebuffer;
@@ -266,15 +266,11 @@ extern "C" fn kernel_main(info: *const vibeos_kernel::BootInfo) -> ! {
     } else {
         None
     };
-    let mut cursor_x = 0i32;
-    let mut cursor_y = 0i32;
-    if let Some(fb) = framebuffer {
-        let max_x = fb.width.saturating_sub(1).min(i32::MAX as u32);
-        let max_y = fb.height.saturating_sub(1).min(i32::MAX as u32);
-        cursor_x = (fb.width / 2).min(max_x) as i32;
-        cursor_y = (fb.height / 2).min(max_y) as i32;
+    let mut desktop = framebuffer.map(|fb| DesktopState::new(fb.width, fb.height));
+    if let (Some(fb), Some(state)) = (framebuffer, desktop.as_ref()) {
         // SAFETY: BootInfo still owns the identity-mapped framebuffer and the kernel is its only writer.
-        if unsafe { framebuffer::render_with_pointer_cursor(fb, cursor_x, cursor_y) } {
+        if unsafe { framebuffer::render_desktop(fb, state) } {
+            let (cursor_x, cursor_y) = state.cursor();
             logger::info(format_args!(
                 "Framebuffer rendered; pointer cursor at x={}, y={}",
                 cursor_x, cursor_y
@@ -286,38 +282,35 @@ extern "C" fn kernel_main(info: *const vibeos_kernel::BootInfo) -> ! {
         logger::error(format_args!("BootInfo pointer is null"));
     }
     loop {
-        if let Some(event) = input_events::pop_event() {
-            match event {
-                InputEvent::Key(key) => logger::info(format_args!(
-                    "Keyboard event: code={:#04x} pressed={} extended={} ascii={:?}",
-                    key.code, key.pressed, key.extended, key.ascii
-                )),
-                InputEvent::Mouse(packet) => {
-                    if let Some(fb) = framebuffer {
-                        let max_x = fb.width.saturating_sub(1).min(i32::MAX as u32) as i64;
-                        let max_y = fb.height.saturating_sub(1).min(i32::MAX as u32) as i64;
-                        cursor_x = (i64::from(cursor_x) + i64::from(packet.delta_x)).clamp(0, max_x)
-                            as i32;
-                        cursor_y = (i64::from(cursor_y) - i64::from(packet.delta_y)).clamp(0, max_y)
-                            as i32;
-                        // SAFETY: the boot framebuffer remains mapped and exclusively kernel-owned.
-                        if unsafe {
-                            framebuffer::render_with_pointer_cursor(fb, cursor_x, cursor_y)
-                        } {
-                            logger::info(format_args!(
-                                "Mouse cursor moved to x={}, y={}",
-                                cursor_x, cursor_y
-                            ));
-                        }
-                    }
-                    logger::info(format_args!(
-                        "PS/2 mouse packet: dx={} dy={} buttons={:#05b} overflow={}",
-                        packet.delta_x, packet.delta_y, packet.buttons, packet.overflow
-                    ));
+        if let Some(event) = input_events::pop_event()
+            && let (Some(fb), Some(state)) = (framebuffer, desktop.as_mut())
+        {
+            let action = state.handle_event(event);
+            match action {
+                DesktopAction::ButtonClicked => {
+                    logger::info(format_args!("Desktop button clicked"));
+                }
+                DesktopAction::SearchSubmitted => {
+                    logger::info(format_args!("Desktop search submitted"));
+                }
+                DesktopAction::SearchChanged => {
+                    logger::info(format_args!("Desktop search field updated"));
+                }
+                DesktopAction::WindowClosed => {
+                    logger::info(format_args!("Desktop window closed"));
+                }
+                DesktopAction::None | DesktopAction::Redraw => {}
+            }
+            if action != DesktopAction::None {
+                // SAFETY: the boot framebuffer remains mapped and exclusively kernel-owned.
+                if !unsafe { framebuffer::render_desktop(fb, state) } {
+                    logger::error(format_args!("Desktop redraw failed"));
                 }
             }
         }
-        unsafe { core::arch::asm!("hlt", options(nomem, nostack)) };
+        // Re-enable IRQs before halting so the idle loop remains wakeable after
+        // ring-3/syscall smoke paths that may have returned with IF cleared.
+        unsafe { core::arch::asm!("sti", "hlt", options(nomem, nostack)) };
     }
 }
 
