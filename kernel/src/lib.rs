@@ -5,6 +5,7 @@ mod block;
 mod font8x8;
 mod graphics;
 mod heap;
+pub mod page_table;
 
 pub use block::{BlockDevice, BlockDeviceId, BlockDeviceRegistry, BlockError, BlockGeometry};
 pub use graphics::{Canvas, PixelFormat};
