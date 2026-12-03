@@ -4,8 +4,11 @@ use crate::input::InputEvent;
 
 const WINDOW_X: i32 = 24;
 const WINDOW_Y: i32 = 76;
-const BUTTON_RECT: Rect = Rect::new(42, 158, 118, 30);
-const SEARCH_RECT: Rect = Rect::new(174, 158, 230, 30);
+const WINDOW_WIDTH: u32 = 600;
+const WINDOW_HEIGHT: u32 = 300;
+const WINDOW_TITLE_HEIGHT: u32 = 26;
+const BUTTON_RECT: Rect = Rect::new(18, 82, 118, 30);
+const SEARCH_RECT: Rect = Rect::new(150, 82, 230, 30);
 const SEARCH_CAPACITY: usize = 32;
 const STATUS_CAPACITY: usize = 32;
 
@@ -47,6 +50,14 @@ impl Rect {
             && x < left + i64::from(self.width)
             && y < top + i64::from(self.height)
     }
+
+    fn translated(self, delta_x: i32, delta_y: i32) -> Self {
+        Self {
+            x: self.x.saturating_add(delta_x),
+            y: self.y.saturating_add(delta_y),
+            ..self
+        }
+    }
 }
 
 pub struct DesktopState {
@@ -56,6 +67,9 @@ pub struct DesktopState {
     cursor_y: i32,
     mouse_buttons: u8,
     window_open: bool,
+    window_x: i32,
+    window_y: i32,
+    dragging_window: bool,
     button_pressed: bool,
     search_focused: bool,
     search: [u8; SEARCH_CAPACITY],
@@ -75,6 +89,9 @@ impl DesktopState {
             cursor_y: (height / 2).min(max_y) as i32,
             mouse_buttons: 0,
             window_open: true,
+            window_x: WINDOW_X,
+            window_y: WINDOW_Y,
+            dragging_window: false,
             button_pressed: false,
             search_focused: false,
             search: [0; SEARCH_CAPACITY],
@@ -90,6 +107,10 @@ impl DesktopState {
 
     pub const fn window_open(&self) -> bool {
         self.window_open
+    }
+
+    pub const fn window_position(&self) -> (i32, i32) {
+        (self.window_x, self.window_y)
     }
 
     pub const fn button_pressed(&self) -> bool {
@@ -154,8 +175,11 @@ impl DesktopState {
         let previous_left = self.mouse_buttons & 1 != 0;
         let next_left = packet.buttons & 1 != 0;
         self.mouse_buttons = packet.buttons;
+        if self.dragging_window && previous_left {
+            self.move_window(packet.delta_x, -i32::from(packet.delta_y));
+        }
         if previous_left == next_left {
-            return if moved {
+            return if moved || (self.dragging_window && previous_left) {
                 DesktopAction::Redraw
             } else {
                 DesktopAction::None
@@ -166,19 +190,25 @@ impl DesktopState {
         }
 
         if next_left {
-            self.search_focused = SEARCH_RECT.contains(self.cursor_x, self.cursor_y);
-            self.button_pressed = BUTTON_RECT.contains(self.cursor_x, self.cursor_y);
-            if Self::close_rect(self.width).contains(self.cursor_x, self.cursor_y) {
+            self.search_focused = self.search_rect().contains(self.cursor_x, self.cursor_y);
+            self.button_pressed = self.button_rect().contains(self.cursor_x, self.cursor_y);
+            if self.close_rect().contains(self.cursor_x, self.cursor_y) {
                 self.window_open = false;
                 self.button_pressed = false;
                 self.search_focused = false;
                 return DesktopAction::WindowClosed;
             }
+            self.dragging_window = self.title_rect().contains(self.cursor_x, self.cursor_y);
+            if self.dragging_window {
+                self.search_focused = false;
+                self.button_pressed = false;
+            }
             return DesktopAction::Redraw;
         }
 
+        self.dragging_window = false;
         let clicked_button =
-            self.button_pressed && BUTTON_RECT.contains(self.cursor_x, self.cursor_y);
+            self.button_pressed && self.button_rect().contains(self.cursor_x, self.cursor_y);
         self.button_pressed = false;
         if clicked_button {
             self.set_status(b"Button clicked");
@@ -188,14 +218,53 @@ impl DesktopState {
         }
     }
 
-    fn close_rect(width: u32) -> Rect {
-        let window_width = width.saturating_sub(48).min(600);
+    fn title_rect(&self) -> Rect {
         Rect::new(
-            WINDOW_X.saturating_add(window_width.min(i32::MAX as u32) as i32 - 20),
-            WINDOW_Y.saturating_add(4),
+            self.window_x,
+            self.window_y,
+            self.window_size().0.saturating_sub(20),
+            WINDOW_TITLE_HEIGHT,
+        )
+    }
+
+    fn button_rect(&self) -> Rect {
+        BUTTON_RECT.translated(self.window_x, self.window_y)
+    }
+
+    fn search_rect(&self) -> Rect {
+        SEARCH_RECT.translated(self.window_x, self.window_y)
+    }
+
+    fn close_rect(&self) -> Rect {
+        let window_width = self.window_size().0;
+        Rect::new(
+            self.window_x
+                .saturating_add(window_width.min(i32::MAX as u32) as i32 - 20),
+            self.window_y.saturating_add(4),
             14,
             14,
         )
+    }
+
+    fn window_size(&self) -> (u32, u32) {
+        (
+            self.width.saturating_sub(48).min(WINDOW_WIDTH),
+            self.height.saturating_sub(100).min(WINDOW_HEIGHT),
+        )
+    }
+
+    fn move_window(&mut self, delta_x: i16, delta_y: i32) {
+        let (window_width, window_height) = self.window_size();
+        let max_x = self.width.saturating_sub(window_width).min(i32::MAX as u32) as i32;
+        let max_y = self
+            .height
+            .saturating_sub(window_height)
+            .min(i32::MAX as u32) as i32;
+        let min_y = 48.min(max_y);
+        self.window_x =
+            (i64::from(self.window_x) + i64::from(delta_x)).clamp(0, i64::from(max_x)) as i32;
+        self.window_y = (i64::from(self.window_y) + i64::from(delta_y))
+            .clamp(i64::from(min_y), i64::from(max_y)) as i32;
     }
 
     fn set_status(&mut self, status: &[u8]) {
@@ -294,5 +363,36 @@ mod tests {
         );
         assert_eq!(desktop.cursor(), (79, 59));
         assert_eq!(desktop.handle_event(mouse(0, 0, 0)), DesktopAction::None);
+    }
+
+    #[test]
+    fn title_bar_drag_moves_the_window_and_its_search_hit_target() {
+        let mut desktop = DesktopState::new(1280, 800);
+        desktop.handle_event(mouse(0, -540, 312));
+        assert_eq!(desktop.cursor(), (100, 88));
+        desktop.handle_event(mouse(1, 0, 0));
+        assert_eq!(
+            desktop.handle_event(mouse(1, 30, -20)),
+            DesktopAction::Redraw
+        );
+        assert_eq!(desktop.window_position(), (54, 96));
+        desktop.handle_event(mouse(0, 0, 0));
+
+        desktop.handle_event(mouse(0, 90, -70));
+        assert_eq!(desktop.cursor(), (220, 178));
+        desktop.handle_event(mouse(1, 0, 0));
+        assert!(desktop.search_focused());
+    }
+
+    #[test]
+    fn title_bar_drag_keeps_the_window_inside_the_visible_desktop() {
+        let mut desktop = DesktopState::new(1280, 800);
+        desktop.handle_event(mouse(0, -540, 312));
+        desktop.handle_event(mouse(1, 0, 0));
+        desktop.handle_event(mouse(1, -120, 100));
+        assert_eq!(desktop.window_position(), (0, 48));
+        desktop.handle_event(mouse(1, i16::MAX, i16::MIN));
+        assert_eq!(desktop.window_position(), (680, 500));
+        desktop.handle_event(mouse(0, 0, 0));
     }
 }
