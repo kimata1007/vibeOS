@@ -1,0 +1,298 @@
+//! Small, fixed-layout desktop interaction state for the framebuffer demo.
+
+use crate::input::InputEvent;
+
+const WINDOW_X: i32 = 24;
+const WINDOW_Y: i32 = 76;
+const BUTTON_RECT: Rect = Rect::new(42, 158, 118, 30);
+const SEARCH_RECT: Rect = Rect::new(174, 158, 230, 30);
+const SEARCH_CAPACITY: usize = 32;
+const STATUS_CAPACITY: usize = 32;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DesktopAction {
+    None,
+    Redraw,
+    SearchChanged,
+    ButtonClicked,
+    SearchSubmitted,
+    WindowClosed,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Rect {
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+}
+
+impl Rect {
+    const fn new(x: i32, y: i32, width: u32, height: u32) -> Self {
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    fn contains(self, x: i32, y: i32) -> bool {
+        let x = i64::from(x);
+        let y = i64::from(y);
+        let left = i64::from(self.x);
+        let top = i64::from(self.y);
+        x >= left
+            && y >= top
+            && x < left + i64::from(self.width)
+            && y < top + i64::from(self.height)
+    }
+}
+
+pub struct DesktopState {
+    width: u32,
+    height: u32,
+    cursor_x: i32,
+    cursor_y: i32,
+    mouse_buttons: u8,
+    window_open: bool,
+    button_pressed: bool,
+    search_focused: bool,
+    search: [u8; SEARCH_CAPACITY],
+    search_len: usize,
+    status: [u8; STATUS_CAPACITY],
+    status_len: usize,
+}
+
+impl DesktopState {
+    pub fn new(width: u32, height: u32) -> Self {
+        let max_x = width.saturating_sub(1).min(i32::MAX as u32);
+        let max_y = height.saturating_sub(1).min(i32::MAX as u32);
+        Self {
+            width,
+            height,
+            cursor_x: (width / 2).min(max_x) as i32,
+            cursor_y: (height / 2).min(max_y) as i32,
+            mouse_buttons: 0,
+            window_open: true,
+            button_pressed: false,
+            search_focused: false,
+            search: [0; SEARCH_CAPACITY],
+            search_len: 0,
+            status: [0; STATUS_CAPACITY],
+            status_len: 0,
+        }
+    }
+
+    pub const fn cursor(&self) -> (i32, i32) {
+        (self.cursor_x, self.cursor_y)
+    }
+
+    pub const fn window_open(&self) -> bool {
+        self.window_open
+    }
+
+    pub const fn button_pressed(&self) -> bool {
+        self.button_pressed
+    }
+
+    pub const fn search_focused(&self) -> bool {
+        self.search_focused
+    }
+
+    pub fn search_text(&self) -> &[u8] {
+        &self.search[..self.search_len]
+    }
+
+    pub fn status_text(&self) -> &[u8] {
+        &self.status[..self.status_len]
+    }
+
+    /// Apply one key or mouse event and report whether the desktop needs repainting.
+    pub fn handle_event(&mut self, event: InputEvent) -> DesktopAction {
+        match event {
+            InputEvent::Key(key) => self.handle_key(key),
+            InputEvent::Mouse(packet) => self.handle_mouse(packet),
+        }
+    }
+
+    fn handle_key(&mut self, key: crate::KeyEvent) -> DesktopAction {
+        if !self.window_open || !self.search_focused || !key.pressed {
+            return DesktopAction::None;
+        }
+        if key.code == 0x0e {
+            if self.search_len == 0 {
+                return DesktopAction::None;
+            }
+            self.search_len -= 1;
+            return DesktopAction::SearchChanged;
+        }
+        if key.code == 0x1c {
+            self.set_status(b"Search submitted");
+            return DesktopAction::SearchSubmitted;
+        }
+        let Some(byte @ b' '..=b'~') = key.ascii else {
+            return DesktopAction::None;
+        };
+        if self.search_len == SEARCH_CAPACITY {
+            return DesktopAction::None;
+        }
+        self.search[self.search_len] = byte;
+        self.search_len += 1;
+        DesktopAction::SearchChanged
+    }
+
+    fn handle_mouse(&mut self, packet: crate::MousePacket) -> DesktopAction {
+        let max_x = self.width.saturating_sub(1).min(i32::MAX as u32) as i64;
+        let max_y = self.height.saturating_sub(1).min(i32::MAX as u32) as i64;
+        let next_x = (i64::from(self.cursor_x) + i64::from(packet.delta_x)).clamp(0, max_x) as i32;
+        let next_y = (i64::from(self.cursor_y) - i64::from(packet.delta_y)).clamp(0, max_y) as i32;
+        let moved = next_x != self.cursor_x || next_y != self.cursor_y;
+        self.cursor_x = next_x;
+        self.cursor_y = next_y;
+
+        let previous_left = self.mouse_buttons & 1 != 0;
+        let next_left = packet.buttons & 1 != 0;
+        self.mouse_buttons = packet.buttons;
+        if previous_left == next_left {
+            return if moved {
+                DesktopAction::Redraw
+            } else {
+                DesktopAction::None
+            };
+        }
+        if !self.window_open {
+            return DesktopAction::Redraw;
+        }
+
+        if next_left {
+            self.search_focused = SEARCH_RECT.contains(self.cursor_x, self.cursor_y);
+            self.button_pressed = BUTTON_RECT.contains(self.cursor_x, self.cursor_y);
+            if Self::close_rect(self.width).contains(self.cursor_x, self.cursor_y) {
+                self.window_open = false;
+                self.button_pressed = false;
+                self.search_focused = false;
+                return DesktopAction::WindowClosed;
+            }
+            return DesktopAction::Redraw;
+        }
+
+        let clicked_button =
+            self.button_pressed && BUTTON_RECT.contains(self.cursor_x, self.cursor_y);
+        self.button_pressed = false;
+        if clicked_button {
+            self.set_status(b"Button clicked");
+            DesktopAction::ButtonClicked
+        } else {
+            DesktopAction::Redraw
+        }
+    }
+
+    fn close_rect(width: u32) -> Rect {
+        let window_width = width.saturating_sub(48).min(600);
+        Rect::new(
+            WINDOW_X.saturating_add(window_width.min(i32::MAX as u32) as i32 - 20),
+            WINDOW_Y.saturating_add(4),
+            14,
+            14,
+        )
+    }
+
+    fn set_status(&mut self, status: &[u8]) {
+        self.status_len = status.len().min(STATUS_CAPACITY);
+        self.status[..self.status_len].copy_from_slice(&status[..self.status_len]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DesktopAction, DesktopState};
+    use crate::{KeyEvent, MousePacket, input::InputEvent};
+
+    fn mouse(buttons: u8, delta_x: i16, delta_y: i16) -> InputEvent {
+        InputEvent::Mouse(MousePacket {
+            buttons,
+            delta_x,
+            delta_y,
+            overflow: false,
+        })
+    }
+
+    fn key(code: u8, pressed: bool, ascii: Option<u8>) -> InputEvent {
+        InputEvent::Key(KeyEvent {
+            code,
+            pressed,
+            extended: false,
+            ascii,
+        })
+    }
+
+    #[test]
+    fn focuses_search_and_edits_bounded_text_with_keyboard_events() {
+        let mut desktop = DesktopState::new(1280, 800);
+        assert_eq!(desktop.cursor(), (640, 400));
+        desktop.handle_event(mouse(0, -466, 232));
+        assert_eq!(desktop.cursor(), (174, 168));
+        desktop.handle_event(mouse(1, 0, 0));
+        assert!(desktop.search_focused());
+        desktop.handle_event(mouse(0, 0, 0));
+
+        assert_eq!(
+            desktop.handle_event(key(0x1e, true, Some(b'a'))),
+            DesktopAction::SearchChanged
+        );
+        assert_eq!(desktop.search_text(), b"a");
+        assert_eq!(
+            desktop.handle_event(key(0x1e, false, None)),
+            DesktopAction::None
+        );
+        assert_eq!(
+            desktop.handle_event(key(0x0e, true, None)),
+            DesktopAction::SearchChanged
+        );
+        assert!(desktop.search_text().is_empty());
+        assert_eq!(
+            desktop.handle_event(key(0x1c, true, None)),
+            DesktopAction::SearchSubmitted
+        );
+        assert_eq!(desktop.status_text(), b"Search submitted");
+    }
+
+    #[test]
+    fn button_requires_release_inside_and_window_close_stops_widget_input() {
+        let mut desktop = DesktopState::new(1280, 800);
+        desktop.handle_event(mouse(0, -540, 230));
+        assert_eq!(desktop.cursor(), (100, 170));
+        desktop.handle_event(mouse(1, 0, 0));
+        assert!(desktop.button_pressed());
+        assert_eq!(
+            desktop.handle_event(mouse(0, 0, 0)),
+            DesktopAction::ButtonClicked
+        );
+        assert!(!desktop.button_pressed());
+        assert_eq!(desktop.status_text(), b"Button clicked");
+
+        desktop.handle_event(mouse(0, 504, 86));
+        assert_eq!(desktop.cursor(), (604, 84));
+        assert_eq!(
+            desktop.handle_event(mouse(1, 0, 0)),
+            DesktopAction::WindowClosed
+        );
+        assert!(!desktop.window_open());
+        assert_eq!(
+            desktop.handle_event(key(0x1e, true, Some(b'x'))),
+            DesktopAction::None
+        );
+    }
+
+    #[test]
+    fn mouse_motion_and_coordinates_are_clamped_to_the_framebuffer() {
+        let mut desktop = DesktopState::new(80, 60);
+        assert_eq!(
+            desktop.handle_event(mouse(0, i16::MAX, i16::MIN)),
+            DesktopAction::Redraw
+        );
+        assert_eq!(desktop.cursor(), (79, 59));
+        assert_eq!(desktop.handle_event(mouse(0, 0, 0)), DesktopAction::None);
+    }
+}

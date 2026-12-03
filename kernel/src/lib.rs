@@ -2,6 +2,7 @@
 
 //! Shared boot handoff ABI. Addresses remain valid while loader memory is reserved.
 mod block;
+pub mod desktop;
 mod font8x8;
 mod graphics;
 mod heap;
