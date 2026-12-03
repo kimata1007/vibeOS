@@ -115,6 +115,18 @@ pub unsafe fn set_ist1(stack_top: u64) {
     unsafe { ptr::addr_of_mut!((*tss).ist[0]).write_unaligned(stack_top) };
 }
 
+/// Select the kernel stack used when an interrupt arrives from ring 3.
+///
+/// # Safety
+/// The stack must be mapped, writable, aligned, and reserved for privileged
+/// entry. Call only after `initialize` and before entering user mode.
+pub unsafe fn set_rsp0(stack_top: u64) {
+    // SAFETY: caller guarantees TSS initialization and the stack lifetime.
+    let tss = ptr::addr_of_mut!(TSS);
+    // SAFETY: TSS is packed, so rsp[0] must be written unaligned.
+    unsafe { ptr::addr_of_mut!((*tss).rsp[0]).write_unaligned(stack_top) };
+}
+
 fn tss_descriptor_low(base: u64) -> u64 {
     let limit = (size_of::<TaskStateSegment>() - 1) as u64;
     (limit & 0xffff)
