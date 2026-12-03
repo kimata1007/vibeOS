@@ -1,8 +1,12 @@
 //! Bounded parser for statically linked x86-64 user ELF executables.
 
-const PAGE_SIZE: u64 = 4096;
+pub const PAGE_SIZE: u64 = 4096;
 pub const USER_IMAGE_MIN: u64 = 0x4000_0000;
-pub const USER_IMAGE_LIMIT: u64 = 0x5000_0000;
+/// Upper bound for loadable user pages; the page at this address is reserved for the initial stack.
+pub const USER_IMAGE_LIMIT: u64 = 0x4fff_f000;
+pub const USER_STACK_PAGE: u64 = USER_IMAGE_LIMIT;
+pub const USER_STACK_TOP: u64 = USER_STACK_PAGE + PAGE_SIZE;
+pub const MAX_LOAD_PAGES: usize = 256;
 const ELF_HEADER_SIZE: usize = 64;
 const PROGRAM_HEADER_SIZE: usize = 56;
 const MAX_PROGRAM_HEADERS: usize = 16;
@@ -42,6 +46,53 @@ pub enum UserElfError {
     NoLoadSegments,
     InvalidEntry,
     OverlappingSegments,
+    ImageTooLarge,
+}
+
+/// Fill one virtual page from a validated load segment, zeroing BSS and page padding.
+pub fn fill_load_page(
+    file: &[u8],
+    segment: &ElfLoadSegment,
+    page_address: u64,
+    page: &mut [u8],
+) -> Result<(), UserElfError> {
+    if page.is_empty() || !page_address.is_multiple_of(PAGE_SIZE) {
+        return Err(UserElfError::InvalidProgramHeader);
+    }
+    let page_end = page_address
+        .checked_add(page.len() as u64)
+        .ok_or(UserElfError::InvalidProgramHeader)?;
+    let segment_end = segment
+        .virtual_address
+        .checked_add(segment.memory_size as u64)
+        .ok_or(UserElfError::InvalidProgramHeader)?;
+    let file_end = segment
+        .file_offset
+        .checked_add(segment.file_size)
+        .ok_or(UserElfError::InvalidProgramHeader)?;
+    let file_virtual_end = segment
+        .virtual_address
+        .checked_add(segment.file_size as u64)
+        .ok_or(UserElfError::InvalidProgramHeader)?;
+    if segment.file_size > segment.memory_size || file_end > file.len() {
+        return Err(UserElfError::InvalidProgramHeader);
+    }
+
+    page.fill(0);
+    let copy_start = page_address.max(segment.virtual_address);
+    let copy_end = page_end.min(file_virtual_end);
+    if copy_start < copy_end {
+        let source_start = segment.file_offset + (copy_start - segment.virtual_address) as usize;
+        let source_end = source_start + (copy_end - copy_start) as usize;
+        let destination_start = (copy_start - page_address) as usize;
+        let destination_end = destination_start + (copy_end - copy_start) as usize;
+        page[destination_start..destination_end].copy_from_slice(&file[source_start..source_end]);
+    }
+    // A non-overlapping segment page is an error; this catches mismatched loader plans.
+    if page_address >= segment_end || page_end <= segment.virtual_address {
+        return Err(UserElfError::InvalidProgramHeader);
+    }
+    Ok(())
 }
 
 /// Validate a restricted static ELF64 executable for the VibeOS user address range.
@@ -85,6 +136,7 @@ pub fn parse_user_elf(bytes: &[u8]) -> Result<UserElfImage, UserElfError> {
         segment_count: 0,
     };
     let mut entry_is_executable = false;
+    let mut load_pages = 0usize;
     for index in 0..program_count {
         let header = program_offset + index * PROGRAM_HEADER_SIZE;
         let kind = read_u32(bytes, header).ok_or(UserElfError::InvalidProgramHeader)?;
@@ -136,6 +188,12 @@ pub fn parse_user_elf(bytes: &[u8]) -> Result<UserElfImage, UserElfError> {
             .checked_add(PAGE_SIZE - 1)
             .ok_or(UserElfError::InvalidProgramHeader)?
             & !(PAGE_SIZE - 1);
+        load_pages = load_pages
+            .checked_add(((page_end - page_start) / PAGE_SIZE) as usize)
+            .ok_or(UserElfError::ImageTooLarge)?;
+        if load_pages > MAX_LOAD_PAGES {
+            return Err(UserElfError::ImageTooLarge);
+        }
         for previous in &image.segments[..image.segment_count] {
             let previous_start = previous.virtual_address & !(PAGE_SIZE - 1);
             let previous_end = previous
@@ -194,7 +252,10 @@ fn read_u64(bytes: &[u8], offset: usize) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ElfLoadSegment, USER_IMAGE_LIMIT, USER_IMAGE_MIN, UserElfError, parse_user_elf};
+    use super::{
+        ElfLoadSegment, USER_IMAGE_LIMIT, USER_IMAGE_MIN, UserElfError, fill_load_page,
+        parse_user_elf,
+    };
 
     const ELF_SIZE: usize = 12 * 1024;
     const PH0: usize = 64;
@@ -260,6 +321,60 @@ mod tests {
     }
 
     #[test]
+    fn fills_segment_page_and_zeroes_bss_and_padding() {
+        let file = b"headerCODEtail";
+        let segment = ElfLoadSegment {
+            flags: 5,
+            file_offset: 6,
+            virtual_address: USER_IMAGE_MIN + 100,
+            file_size: 4,
+            memory_size: 12,
+        };
+        let mut page = [0xa5; 4096];
+        fill_load_page(file, &segment, USER_IMAGE_MIN, &mut page).unwrap();
+        assert_eq!(&page[..100], &[0; 100]);
+        assert_eq!(&page[100..104], b"CODE");
+        assert_eq!(&page[104..112], &[0; 8]);
+        assert_eq!(&page[112..], &[0; 4096 - 112]);
+    }
+
+    #[test]
+    fn fills_unaligned_segment_across_page_boundary() {
+        let file = b"abcd";
+        let segment = ElfLoadSegment {
+            flags: 6,
+            file_offset: 0,
+            virtual_address: USER_IMAGE_MIN + 4094,
+            file_size: 4,
+            memory_size: 8,
+        };
+        let mut page = [0xa5; 4096];
+        fill_load_page(file, &segment, USER_IMAGE_MIN + 4096, &mut page).unwrap();
+        assert_eq!(&page[..2], b"cd");
+        assert_eq!(&page[2..], &[0; 4094]);
+    }
+
+    #[test]
+    fn rejects_segment_page_and_file_range_mismatches() {
+        let segment = ElfLoadSegment {
+            flags: 5,
+            file_offset: 8,
+            virtual_address: USER_IMAGE_MIN,
+            file_size: 2,
+            memory_size: 2,
+        };
+        let mut page = [0u8; 4096];
+        assert_eq!(
+            fill_load_page(b"short", &segment, USER_IMAGE_MIN, &mut page),
+            Err(UserElfError::InvalidProgramHeader)
+        );
+        assert_eq!(
+            fill_load_page(b"0123456789", &segment, USER_IMAGE_MIN + 4096, &mut page),
+            Err(UserElfError::InvalidProgramHeader)
+        );
+    }
+
+    #[test]
     fn rejects_wrong_architecture_truncated_headers_and_tables() {
         let mut bytes = valid_elf();
         put16(&mut bytes, 18, 3);
@@ -303,6 +418,17 @@ mod tests {
             parse_user_elf(&bytes),
             Err(UserElfError::InvalidProgramHeader)
         );
+    }
+
+    #[test]
+    fn rejects_images_exceeding_the_load_page_budget() {
+        let mut bytes = valid_elf();
+        put64(
+            &mut bytes,
+            PH0 + 40,
+            (super::MAX_LOAD_PAGES as u64 + 1) * 4096,
+        );
+        assert_eq!(parse_user_elf(&bytes), Err(UserElfError::ImageTooLarge));
     }
 
     #[test]

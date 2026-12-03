@@ -263,6 +263,61 @@ pub unsafe fn map_user_page(
     Ok(())
 }
 
+/// Restore the supervisor identity mapping for a previously installed user page.
+///
+/// # Safety
+/// The caller must serialize page-table changes, ensure the page is no longer
+/// executing or accessed by user code, and own the mapped frame before freeing it.
+/// The virtual address must be page-aligned and below 4 GiB.
+pub unsafe fn unmap_user_page(virtual_address: u64) -> Result<u64, VirtualMemoryError> {
+    if virtual_address >= MAPPED_BYTES || !virtual_address.is_multiple_of(PAGE_SIZE as u64) {
+        return Err(VirtualMemoryError::UnsupportedAddressRange);
+    }
+    if !unsafe { ptr::addr_of!(INITIALIZED).read() } {
+        return Err(VirtualMemoryError::InvalidBootInfo);
+    }
+
+    // SAFETY: active page tables are resident in the identity map below 4 GiB.
+    let root = unsafe { current_root()? } & PAGE_ADDRESS_MASK;
+    let pml4 = root as *mut u64;
+    let pml4_index = ((virtual_address >> 39) & 0x1ff) as usize;
+    let pdpt_index = ((virtual_address >> 30) & 0x1ff) as usize;
+    let pd_index = ((virtual_address >> 21) & 0x1ff) as usize;
+    let pt_index = ((virtual_address >> 12) & 0x1ff) as usize;
+
+    // SAFETY: indices are bounded and each present entry points to a resident table.
+    let pml4_entry = unsafe { ptr::read_volatile(pml4.add(pml4_index)) };
+    if pml4_entry & PAGE_PRESENT == 0 {
+        return Err(VirtualMemoryError::InvalidPageTable);
+    }
+    let pdpt = (pml4_entry & PAGE_ADDRESS_MASK) as *mut u64;
+    // SAFETY: the present PML4 entry points to a page-directory-pointer table.
+    let pdpt_entry = unsafe { ptr::read_volatile(pdpt.add(pdpt_index)) };
+    if pdpt_entry & PAGE_PRESENT == 0 {
+        return Err(VirtualMemoryError::InvalidPageTable);
+    }
+    let directory = (pdpt_entry & PAGE_ADDRESS_MASK) as *mut u64;
+    // SAFETY: the present PDPT entry points to a page directory.
+    let directory_entry = unsafe { ptr::read_volatile(directory.add(pd_index)) };
+    if directory_entry & PAGE_PRESENT == 0 || directory_entry & PAGE_SIZE_FLAG != 0 {
+        return Err(VirtualMemoryError::InvalidPageTable);
+    }
+    let table = (directory_entry & PAGE_ADDRESS_MASK) as *mut u64;
+    // SAFETY: the present PDE points to a resident page table.
+    let leaf = unsafe { ptr::read_volatile(table.add(pt_index)) };
+    if leaf & (PAGE_PRESENT | PAGE_USER) != (PAGE_PRESENT | PAGE_USER) {
+        return Err(VirtualMemoryError::InvalidPageTable);
+    }
+
+    let mapped_frame = leaf & PAGE_ADDRESS_MASK;
+    let identity_entry = virtual_address | PAGE_PRESENT | PAGE_WRITABLE;
+    // SAFETY: restore the original supervisor writable identity mapping.
+    unsafe { ptr::write_volatile(table.add(pt_index), identity_entry) };
+    // SAFETY: invalidate the stale translation for this page on the current CPU.
+    unsafe { asm!("invlpg [{}]", in(reg) virtual_address, options(nostack, preserves_flags)) };
+    Ok(mapped_frame)
+}
+
 const _: () = assert!(size_of::<u64>() == 8);
 const _: () = assert!(PAGE_TABLE_FRAMES == 2 + 4);
 const _: () = assert!(ENTRIES_PER_TABLE * LARGE_PAGE_SIZE as usize == 1 << 30);
