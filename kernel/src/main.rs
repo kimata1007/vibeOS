@@ -17,6 +17,7 @@ mod pci;
 mod physical_memory;
 mod pic;
 mod timer;
+mod user_loader;
 mod virtual_memory;
 
 const KERNEL_HEAP_SIZE: usize = 1024 * 1024;
@@ -223,6 +224,13 @@ extern "C" fn kernel_main(info: *const vibeos_kernel::BootInfo) -> ! {
         logger::error(format_args!(
             "Ring-3 entry and exit syscall smoke test failed"
         ));
+    }
+    if user_loader::ring3_elf_smoke_test() {
+        logger::info(format_args!(
+            "ELF PT_LOAD, BSS, user stack, and ring-3 execution verified"
+        ));
+    } else {
+        logger::error(format_args!("ELF user image loading smoke test failed"));
     }
 
     // The loader stack and map remain reserved until the kernel no longer needs them.
